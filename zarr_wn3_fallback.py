@@ -3,7 +3,7 @@ WeatherNext 3 (0.1° / 10 km & 0.05° / 5 km, 1-hour step, 250-member Statistics
 Fallback GCS Zarr v3 Extractor with HTTP Range + libzstd Streaming Decompression.
 
 Lee directamente desde gs://weathernext3_statistics_spatial (non-requester-pays, $0.00 cost)
-utilizando libzstd en C y peticiones HTTP Range de bytes parciales.
+utilizando libzstd en C y peticiones HTTP Range de bytes parciales para Chile Central.
 """
 
 from concurrent.futures import ThreadPoolExecutor, as_completed
@@ -11,7 +11,6 @@ import ctypes
 from datetime import datetime, timedelta, timezone
 import json
 import os
-from pathlib import Path
 import socket
 import time
 import urllib.parse
@@ -55,17 +54,6 @@ LAT_0P05_END = 1264
 LON_0P05_START = 5760
 LON_0P05_END = 5812
 
-# Brasil Target Bounding Box (Río de Janeiro, Ilha Grande, Angra dos Reis, Paraty, Búzios):
-LAT_RIO_START = 665
-LAT_RIO_END = 678
-LON_RIO_START = 3152
-LON_RIO_END = 3183
-
-LAT_RIO_0P05_START = 1330
-LAT_RIO_0P05_END = 1356
-LON_RIO_0P05_START = 6304
-LON_RIO_0P05_END = 6366
-
 libzstd = ctypes.CDLL("libzstd.so.1")
 
 
@@ -104,7 +92,7 @@ def get_credentials():
     return creds
 
 
-def find_latest_synoptic_run(creds, min_chunks: int = 120) -> tuple[str, datetime]:
+def find_latest_synoptic_run(creds, min_chunks: int = 168) -> tuple[str, datetime]:
     """Finds the latest WeatherNext 3 run in GCS with at least min_chunks hourly steps."""
     now_utc = datetime.now(timezone.utc)
     candidates = []
@@ -172,13 +160,13 @@ def decompress_partial(raw: bytes, target_rows: int, n_cols: int) -> np.ndarray 
         libzstd.ZSTD_freeDStream(dctx)
 
 
-def extract_weathernext3(hours: int = 120, workers: int = 32) -> str:
+def extract_weathernext3(hours: int = 168, workers: int = 32) -> str:
     t_start = time.time()
     creds = get_credentials()
-    run_name, init_dt = find_latest_synoptic_run(creds, min_chunks=min(hours, 120))
-    console.print(f"[bold cyan]🚀 WeatherNext 3.0 (Zarr v3 Fallback):[/bold cyan] {run_name} (init_time: {init_dt.isoformat()})")
+    run_name, init_dt = find_latest_synoptic_run(creds, min_chunks=max(hours, 120))
+    console.print(f"[bold cyan][WN3 Zarr][/bold cyan] {run_name} (init_time: {init_dt.isoformat()})")
     console.print(
-        f"📡 Extrayendo {hours} pasos horarios (1h) @ 0.1° (10 km) + 0.05° (5 km) desde gs://{BUCKET}..."
+        f"Extrayendo {hours} pasos horarios (1h) @ 0.1° (10 km) + 0.05° (5 km) desde gs://{BUCKET}..."
     )
 
     http = urllib3.PoolManager(maxsize=workers)
@@ -198,6 +186,11 @@ def extract_weathernext3(hours: int = 120, workers: int = 32) -> str:
         "wind_speed_10m_p50": 8500000,
         "wind_speed_10m_p90": 8500000,
         "mean_sea_level_pressure_p50": 7500000,
+        "total_cloud_cover_p50": 8500000,
+        "low_cloud_cover_p50": 8500000,
+        "surface_solar_radiation_downwards_1hr_p50": 8500000,
+        "total_sky_direct_solar_radiation_at_surface_1hr_p50": 8500000,
+        "dewpoint_temperature_2m_p50": 7600000,
     }
 
     def fetch_0p1(args):
@@ -339,7 +332,7 @@ def extract_weathernext3(hours: int = 120, workers: int = 32) -> str:
     map_lon = np.array([int(np.argmin(np.abs(lons_0p1 - lo))) for lo in lons_0p05])
 
     target_boxes = [
-        (-34.30, -32.90, -71.75, -70.15),
+        (-34.30, -32.85, -71.75, -70.15),
         (-30.15, -29.80, -71.40, -71.10),
     ]
 
@@ -386,6 +379,11 @@ def extract_weathernext3(hours: int = 120, workers: int = 32) -> str:
         w10_p50 = data_0p1["wind_speed_10m_p50"][t_idx] * 3.6
         w10_p90 = data_0p1["wind_speed_10m_p90"][t_idx] * 3.6
         mslp_p50 = data_0p1["mean_sea_level_pressure_p50"][t_idx] / 100.0
+        tcc_raw = data_0p1["total_cloud_cover_p50"][t_idx]
+        lcc_raw = data_0p1["low_cloud_cover_p50"][t_idx]
+        ssrd_raw = data_0p1["surface_solar_radiation_downwards_1hr_p50"][t_idx]
+        fdir_raw = data_0p1["total_sky_direct_solar_radiation_at_surface_1hr_p50"][t_idx]
+        dew_raw = data_0p1["dewpoint_temperature_2m_p50"][t_idx]
 
         for i05, j05, la, lo, i10, j10 in keep_0p05_indices:
             t_5km_c = float(t2m_10k[i10, j10] + cur_delta[i05, j05])
@@ -412,6 +410,11 @@ def extract_weathernext3(hours: int = 120, workers: int = 32) -> str:
                     "wind_10m_p50_kmh": float(w10_p50[i10, j10]),
                     "wind_10m_p90_kmh": float(w10_p90[i10, j10]),
                     "pressure_p50_hpa": float(mslp_p50[i10, j10]),
+                    "tcc_p50_pct": max(0.0, min(100.0, float(tcc_raw[i10, j10]) * 100.0)),
+                    "lcc_p50_pct": max(0.0, min(100.0, float(lcc_raw[i10, j10]) * 100.0)),
+                    "ssrd_1h_p50_wm2": max(0.0, float(ssrd_raw[i10, j10]) / 3600.0),
+                    "fdir_1h_p50_wm2": max(0.0, float(fdir_raw[i10, j10]) / 3600.0),
+                    "dewpoint_2m_p50_c": float(dew_raw[i10, j10] - 273.15),
                 }
             )
 
@@ -424,270 +427,6 @@ def extract_weathernext3(hours: int = 120, workers: int = 32) -> str:
     df.to_parquet(out_latest, index=False)
     elapsed = time.time() - t_start
     console.print(
-        f"[bold green]✅ WeatherNext 3 (Zarr) guardado en {out_latest}:[/bold green] {len(df):,} filas en {elapsed:.1f}s"
-    )
-    return out_latest
-
-
-def extract_weathernext3_rio(hours: int = 216, workers: int = 24) -> str:
-    """Extrae pronóstico de WeatherNext 3.0 para Río de Janeiro, Ilha Grande, Angra, Paraty y Búzios."""
-    t_start = time.time()
-    creds = get_credentials()
-    run_name, init_dt = find_latest_synoptic_run(creds, min_chunks=min(hours, 120))
-    console.print(f"[bold bright_magenta]🚀 WeatherNext 3.0 (Zarr v3 Brasil):[/bold bright_magenta] {run_name} (init_time: {init_dt.isoformat()})")
-
-    http = urllib3.PoolManager(maxsize=workers)
-    base_zarr = f"{BASE_PREFIX}/{run_name}/predictions.zarr"
-
-    vars_0p1 = [
-        "imerg_tp_1hr_mean",
-        "imerg_tp_1hr_p50",
-        "imerg_tp_1hr_p75",
-        "imerg_tp_1hr_p90",
-        "total_precipitation_1hr_mean",
-        "total_precipitation_1hr_p50",
-        "total_precipitation_1hr_p75",
-        "total_precipitation_1hr_p90",
-        "temperature_2m_p50",
-        "wind_speed_100m_p90",
-        "wind_speed_10m_p50",
-        "wind_speed_10m_p90",
-        "mean_sea_level_pressure_p50",
-        "total_cloud_cover_p50",
-        "low_cloud_cover_p50",
-        "surface_solar_radiation_downwards_1hr_p50",
-        "total_sky_direct_solar_radiation_at_surface_1hr_p50",
-        "dewpoint_temperature_2m_p50",
-    ]
-
-    def fetch_chunk(args):
-        var, t_idx = args
-        path = f"{base_zarr}/{var}/c/{t_idx}/0/0"
-        url = (
-            f"https://storage.googleapis.com/storage/v1/b/{BUCKET}/o/"
-            + urllib.parse.quote(path, safe="")
-            + "?alt=media"
-        )
-        for attempt in range(2):
-            cur_max_b = 12000000 if attempt == 0 else 15000000
-            try:
-                r = http.request(
-                    "GET",
-                    url,
-                    headers={
-                        "Authorization": f"Bearer {creds.token}",
-                        "Range": f"bytes=0-{cur_max_b}",
-                    },
-                    preload_content=False,
-                    timeout=20.0,
-                )
-                if r.status == 404:
-                    r.release_conn()
-                    return var, t_idx, None
-                raw = r.read()
-                r.release_conn()
-                arr = decompress_partial(raw, LAT_RIO_END, 3600)
-                if arr is not None:
-                    return var, t_idx, arr[LAT_RIO_START:LAT_RIO_END, LON_RIO_START:LON_RIO_END].copy()
-            except Exception:
-                pass
-        return var, t_idx, None
-
-    data = {var: [None] * hours for var in vars_0p1}
-
-    with Progress(
-        SpinnerColumn(),
-        TextColumn("[bold cyan]{task.description}"),
-        BarColumn(),
-        MofNCompleteColumn(),
-        TimeElapsedColumn(),
-        TimeRemainingColumn(),
-    ) as progress:
-        task_id = progress.add_task(f"Descargando tensores Río ({hours}h)...", total=len(vars_0p1) * hours)
-        with ThreadPoolExecutor(max_workers=workers) as executor:
-            for var in vars_0p1:
-                futures = [executor.submit(fetch_chunk, (var, t_idx)) for t_idx in range(hours)]
-                for fut in as_completed(futures):
-                    _, t_idx, slice_arr = fut.result()
-                    data[var][t_idx] = slice_arr
-                    progress.advance(task_id)
-                import gc
-                gc.collect()
-
-    n_lat = LAT_RIO_END - LAT_RIO_START
-    n_lon = LON_RIO_END - LON_RIO_START
-    for var in vars_0p1:
-        for t in range(hours):
-            if data[var][t] is None:
-                prev_arr = next((data[var][k] for k in range(t - 1, -1, -1) if data[var][k] is not None), None)
-                next_arr = next((data[var][k] for k in range(t + 1, hours) if data[var][k] is not None), None)
-                if prev_arr is not None and next_arr is not None:
-                    data[var][t] = (prev_arr + next_arr) / 2.0
-                elif prev_arr is not None:
-                    data[var][t] = prev_arr.copy()
-                elif next_arr is not None:
-                    data[var][t] = next_arr.copy()
-                else:
-                    data[var][t] = np.zeros((n_lat, n_lon), dtype="float32")
-
-    sample_t_0p05 = sorted(list(set(list(range(0, hours, 6)) + [hours - 1])))
-
-    def fetch_0p05_rio(t_idx):
-        path = f"{base_zarr}/station_head_temperature_2m_p50/c/{t_idx}/0/0"
-        url = (
-            f"https://storage.googleapis.com/storage/v1/b/{BUCKET}/o/"
-            + urllib.parse.quote(path, safe="")
-            + "?alt=media"
-        )
-        for attempt in range(2):
-            cur_max_b = 32000000 if attempt == 0 else 36000000
-            try:
-                r = http.request(
-                    "GET",
-                    url,
-                    headers={
-                        "Authorization": f"Bearer {creds.token}",
-                        "Range": f"bytes=0-{cur_max_b}",
-                    },
-                    preload_content=False,
-                    timeout=25.0,
-                )
-                if r.status not in (200, 206):
-                    r.release_conn()
-                    return t_idx, None
-                raw = r.read()
-                r.release_conn()
-                arr = decompress_partial(raw, LAT_RIO_0P05_END, 7200)
-                if arr is not None:
-                    return (
-                        t_idx,
-                        arr[LAT_RIO_0P05_START:LAT_RIO_0P05_END, LON_RIO_0P05_START:LON_RIO_0P05_END].copy(),
-                    )
-            except Exception:
-                pass
-        return t_idx, None
-
-    data_0p05_samples = {}
-    with Progress(
-        SpinnerColumn(),
-        TextColumn("[bold bright_magenta]{task.description}"),
-        BarColumn(),
-        MofNCompleteColumn(),
-        TimeElapsedColumn(),
-        TimeRemainingColumn(),
-    ) as progress:
-        task_05 = progress.add_task("Extrayendo cabezal 5 km Brasil...", total=len(sample_t_0p05))
-        with ThreadPoolExecutor(max_workers=min(workers, 16)) as executor_05:
-            futures_05 = {executor_05.submit(fetch_0p05_rio, t_idx): t_idx for t_idx in sample_t_0p05}
-            for fut in as_completed(futures_05):
-                t_idx, arr05 = fut.result()
-                if arr05 is not None:
-                    data_0p05_samples[t_idx] = arr05
-                progress.advance(task_05)
-
-    lats = np.round(-90.0 + np.arange(LAT_RIO_START, LAT_RIO_END) * 0.1, 2)
-    lons = np.round(-360.0 + np.arange(LON_RIO_START, LON_RIO_END) * 0.1, 2)
-
-    map_i05 = np.array([int(round((la + 90.0) * 20)) - LAT_RIO_0P05_START for la in lats])
-    map_j05 = np.array([int(round((lo + 360.0) * 20)) - LON_RIO_0P05_START for lo in lons])
-
-    valid_t05 = sorted(data_0p05_samples.keys())
-    delta_samples = {}
-    for t_s in valid_t05:
-        if data_0p05_samples[t_s] is not None and data["temperature_2m_p50"][t_s] is not None:
-            t05_grid = data_0p05_samples[t_s]
-            t10_grid = data["temperature_2m_p50"][t_s]
-            t05_matched = t05_grid[np.ix_(map_i05, map_j05)]
-            delta_samples[t_s] = t05_matched - t10_grid
-
-    rows = []
-    for t_idx in range(hours):
-        lead_h = t_idx + 1
-        end_dt = init_dt + timedelta(hours=lead_h)
-
-        if valid_t05 and valid_t05[0] in delta_samples:
-            if t_idx <= valid_t05[0]:
-                cur_delta = delta_samples[valid_t05[0]]
-            elif t_idx >= valid_t05[-1]:
-                cur_delta = delta_samples[valid_t05[-1]]
-            else:
-                idx_hi = next((k for k, v in enumerate(valid_t05) if v >= t_idx), len(valid_t05) - 1)
-                t_lo, t_hi = valid_t05[idx_hi - 1], valid_t05[idx_hi]
-                w = (t_idx - t_lo) / max(1, (t_hi - t_lo))
-                cur_delta = (1.0 - w) * delta_samples.get(t_lo, np.zeros((len(lats), len(lons)), dtype="float32")) + \
-                            w * delta_samples.get(t_hi, np.zeros((len(lats), len(lons)), dtype="float32"))
-        else:
-            cur_delta = np.zeros((len(lats), len(lons)), dtype="float32")
-
-        imerg_mean = data["imerg_tp_1hr_mean"][t_idx] * 1000.0
-        imerg_p50 = data["imerg_tp_1hr_p50"][t_idx] * 1000.0
-        imerg_p75 = data["imerg_tp_1hr_p75"][t_idx] * 1000.0
-        imerg_p90 = data["imerg_tp_1hr_p90"][t_idx] * 1000.0
-
-        tp_mean = data["total_precipitation_1hr_mean"][t_idx] * 1000.0
-        tp_p50 = data["total_precipitation_1hr_p50"][t_idx] * 1000.0
-        tp_p75 = data["total_precipitation_1hr_p75"][t_idx] * 1000.0
-        tp_p90 = data["total_precipitation_1hr_p90"][t_idx] * 1000.0
-
-        t2_p50 = data["temperature_2m_p50"][t_idx] - 273.15
-        w100_p90 = data["wind_speed_100m_p90"][t_idx] * 3.6
-        w10_p50 = data["wind_speed_10m_p50"][t_idx] * 3.6
-        w10_p90 = data["wind_speed_10m_p90"][t_idx] * 3.6
-        mslp_p50 = data["mean_sea_level_pressure_p50"][t_idx] / 100.0
-
-        tcc_raw = data["total_cloud_cover_p50"][t_idx]
-        lcc_raw = data["low_cloud_cover_p50"][t_idx]
-        ssrd_raw = data["surface_solar_radiation_downwards_1hr_p50"][t_idx]
-        fdir_raw = data["total_sky_direct_solar_radiation_at_surface_1hr_p50"][t_idx]
-        dew_raw = data["dewpoint_temperature_2m_p50"][t_idx]
-
-        for i, la in enumerate(lats):
-            for j, lo in enumerate(lons):
-                t_5km_c = float(t2_p50[i, j] + cur_delta[i, j])
-                tcc_pct = max(0.0, min(100.0, float(tcc_raw[i, j]) * 100.0))
-                lcc_pct = max(0.0, min(100.0, float(lcc_raw[i, j]) * 100.0))
-                ssrd_wm2 = max(0.0, float(ssrd_raw[i, j]) / 3600.0)
-                fdir_wm2 = max(0.0, float(fdir_raw[i, j]) / 3600.0)
-                dew_c = float(dew_raw[i, j] - 273.15)
-
-                rows.append({
-                    "init_time": init_dt,
-                    "end_time": end_dt,
-                    "lead_time_hours": lead_h,
-                    "lat": float(la),
-                    "lon": float(lo),
-                    "lat_10km": float(la),
-                    "lon_10km": float(lo),
-                    "imerg_1h_mean_mm": max(0.0, float(imerg_mean[i, j])),
-                    "imerg_1h_p50_mm": max(0.0, float(imerg_p50[i, j])),
-                    "imerg_1h_p75_mm": max(0.0, float(imerg_p75[i, j])),
-                    "imerg_1h_p90_mm": max(0.0, float(imerg_p90[i, j])),
-                    "tp_1h_mean_mm": max(0.0, float(tp_mean[i, j])),
-                    "tp_1h_p50_mm": max(0.0, float(tp_p50[i, j])),
-                    "tp_1h_p75_mm": max(0.0, float(tp_p75[i, j])),
-                    "tp_1h_p90_mm": max(0.0, float(tp_p90[i, j])),
-                    "temp_5km_p50_c": t_5km_c,
-                    "temp_10km_p50_c": float(t2_p50[i, j]),
-                    "wind_100m_p90_kmh": float(w100_p90[i, j]),
-                    "wind_10m_p50_kmh": float(w10_p50[i, j]),
-                    "wind_10m_p90_kmh": float(w10_p90[i, j]),
-                    "pressure_p50_hpa": float(mslp_p50[i, j]),
-                    "tcc_p50_pct": tcc_pct,
-                    "lcc_p50_pct": lcc_pct,
-                    "ssrd_1h_p50_wm2": ssrd_wm2,
-                    "fdir_1h_p50_wm2": fdir_wm2,
-                    "dewpoint_2m_p50_c": dew_c,
-                })
-
-    df = pd.DataFrame(rows)
-    os.makedirs("data", exist_ok=True)
-    ts_str = datetime.now().strftime("%Y%m%d-%H%M")
-    out_ts = f"data/weathernext3_rio_{ts_str}.parquet"
-    out_latest = "data/weathernext3_rio_latest.parquet"
-    df.to_parquet(out_ts, index=False)
-    df.to_parquet(out_latest, index=False)
-    elapsed = time.time() - t_start
-    console.print(
-        f"[bold green]✅ WeatherNext 3 Río & Ilha Grande (Zarr) guardado en {out_latest}:[/bold green] {len(df):,} filas en {elapsed:.1f}s"
+        f"[bold green][OK][/bold green] WeatherNext 3 (Zarr) guardado en {out_latest}: {len(df):,} filas en {elapsed:.1f}s"
     )
     return out_latest

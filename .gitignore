@@ -18,6 +18,7 @@ data/
 # Local Project Specs & Notes
 PROJECT.md
 SPECS.md
+google_earth_engine_access.md
 
 # Credentials & Local Configuration
 config.ini

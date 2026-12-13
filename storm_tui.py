@@ -1,14 +1,12 @@
 #!/usr/bin/env python3
 """
-WEATHERNEXT 3.0 — CLI TUI & ANALIZADOR SINÓPTICO CHILE CENTRAL (Google DeepMind)
-Visualizador offline en terminal para snapshots Parquet de WeatherNext 3.0 (5 km / 10 km, paso 1h, 250 miembros).
-Incluye soporte para presets de ubicación en RM, V Región y alrededores, y detección automática de terminal móvil.
+WEATHERNEXT 3.0 — ANALIZADOR SINÓPTICO CHILE CENTRAL (Omarchy Cyber HUD).
+Visualizador offline en terminal para snapshots Parquet de WeatherNext 3.0
+(5 km / 10 km, paso 1h, 250 miembros), estandarizado al estilo y CLI de ./weather.
 """
 
 import argparse
 from datetime import datetime, timedelta
-from pathlib import Path
-import sys
 
 import polars as pl
 from rich import box
@@ -17,276 +15,305 @@ from rich.panel import Panel
 from rich.table import Table
 from rich.text import Text
 
+from tui_common import (
+    PAL,
+    PRESETS,
+    SANTIAGO_TZ_OFFSET,
+    SPANISH_WEEKDAYS,
+    add_location_args,
+    badge,
+    create_console,
+    filter_preset_df,
+    format_date_title,
+    get_current_clt_time,
+    load_wn3_parquet,
+    panel_title,
+    print_header,
+    render_rain_bar,
+    resolve_location_arg,
+    resolve_preset_key,
+    temp_color,
+)
+
 console = Console()
 
-SANTIAGO_TZ_OFFSET = timedelta(hours=-3)
-SPANISH_WEEKDAYS = ["Lun", "Mar", "Mié", "Jue", "Vie", "Sáb", "Dom"]
+BASIN_KEYS_MOBILE = [
+    "poniente", "casa", "trabajo", "pie_andino", "maipo", "cordillera",
+    "renaca", "vina", "concon", "quilpue", "rancagua",
+]
+BASIN_KEYS_DESKTOP = [*BASIN_KEYS_MOBILE, "serena"]
 
-# Presets oficiales de Chile Central mapeados a WeatherNext 3.0 (0.05° / 5 km & 0.1° / 10 km)
-PRESETS = {
-    "casa": {
-        "alias": "casa",
-        "name": "Ñuñoa (Casa)",
-        "desc": "Santiago Oriente • Plaza Ñuñoa",
-        "target_5km": (-33.45, -70.60),
-        "base_elev_m": 600.0,
-    },
-    "nunoa": {
-        "alias": "nunoa",
-        "name": "Ñuñoa",
-        "desc": "Santiago Oriente • Plaza Ñuñoa",
-        "target_5km": (-33.45, -70.60),
-        "base_elev_m": 600.0,
-    },
-    "trabajo": {
-        "alias": "trabajo",
-        "name": "Las Condes (Trabajo)",
-        "desc": "Santiago Oriente • Eje Apoquindo / Manquehue",
-        "target_5km": (-33.40, -70.55),
-        "base_elev_m": 720.0,
-    },
-    "las_condes": {
-        "alias": "las_condes",
-        "name": "Las Condes",
-        "desc": "Santiago Oriente • Eje Apoquindo / Manquehue",
-        "target_5km": (-33.40, -70.55),
-        "base_elev_m": 720.0,
-    },
-    "pie_andino": {
-        "alias": "pie_andino",
-        "name": "Pie Andino (La Reina / Peñalolén)",
-        "desc": "Falla de Ramón • Quebrada de Macul / Mahuida",
-        "target_5km": (-33.45, -70.50),
-        "base_elev_m": 950.0,
-    },
-    "las_condes_alto": {
-        "alias": "las_condes_alto",
-        "name": "Las Condes Alto / Cantagallo",
-        "desc": "Precordillera Norte • Cantagallo / San Carlos",
-        "target_5km": (-33.35, -70.50),
-        "base_elev_m": 1050.0,
-    },
-    "cordillera": {
-        "alias": "cordillera",
-        "name": "Precordillera / Farellones",
-        "desc": "Cordillera Andina • Farellones / Valle Nevado",
-        "target_5km": (-33.35, -70.30),
-        "base_elev_m": 2400.0,
-    },
-    "maipo": {
-        "alias": "maipo",
-        "name": "San José de Maipo (Cajón del Maipo)",
-        "desc": "Precordillera Sur • Cuenca Río Maipo",
-        "target_5km": (-33.65, -70.35),
-        "base_elev_m": 1050.0,
-    },
-    "poniente": {
-        "alias": "poniente",
-        "name": "Santiago Centro / Poniente",
-        "desc": "Valle Central • Santiago / Pudahuel / Maipú",
-        "target_5km": (-33.45, -70.65),
-        "base_elev_m": 520.0,
-    },
-    "norte": {
-        "alias": "norte",
-        "name": "Santiago Norte (Chicureo)",
-        "desc": "Chicureo • Colina • Lampa",
-        "target_5km": (-33.25, -70.70),
-        "base_elev_m": 580.0,
-    },
-    "vina": {
-        "alias": "vina",
-        "name": "Viña del Mar / Las Salinas",
-        "desc": "Litoral Central • Costa urbana / Playa",
-        "target_5km": (-33.00, -71.55),
-        "base_elev_m": 20.0,
-    },
-    "renaca": {
-        "alias": "renaca",
-        "name": "Reñaca",
-        "desc": "Litoral Central • Playa principal",
-        "target_5km": (-32.95, -71.55),
-        "base_elev_m": 25.0,
-    },
-    "concon": {
-        "alias": "concon",
-        "name": "Concón",
-        "desc": "Litoral Central • Borde costero norte",
-        "target_5km": (-32.90, -71.50),
-        "base_elev_m": 30.0,
-    },
-    "quilpue": {
-        "alias": "quilpue",
-        "name": "Quilpué",
-        "desc": "Interior V Región • Valle Marga Marga",
-        "target_5km": (-33.05, -71.45),
-        "base_elev_m": 120.0,
-    },
-    "rancagua": {
-        "alias": "rancagua",
-        "name": "Rancagua (O'Higgins)",
-        "desc": "Valle Cachapoal • Región de O'Higgins",
-        "target_5km": (-34.15, -70.75),
-        "base_elev_m": 500.0,
-    },
-    "serena": {
-        "alias": "serena",
-        "name": "La Serena / Coquimbo",
-        "desc": "Norte Chico • Bahía de Coquimbo",
-        "target_5km": (-29.95, -71.25),
-        "base_elev_m": 40.0,
-    },
+BASIN_SHORT_MOBILE = {
+    "poniente": "Stgo Centro",
+    "casa": "Nunoa Casa",
+    "trabajo": "Las Condes",
+    "pie_andino": "Pie Andino",
+    "maipo": "S.J. Maipo",
+    "cordillera": "Farellones",
+    "renaca": "Renaca",
+    "vina": "Vina d. Mar",
+    "concon": "Concon",
+    "quilpue": "Quilpue",
+    "rancagua": "Rancagua",
+}
+
+BASIN_SHORT_DESKTOP = {
+    "poniente": "Stgo Centro/Pon.",
+    "casa": "Nunoa (Casa)",
+    "trabajo": "Las Condes",
+    "pie_andino": "Pie Andino (Reina)",
+    "maipo": "San Jose de Maipo",
+    "cordillera": "Farellones (2400m)",
+    "renaca": "Renaca (Playa)",
+    "vina": "Vina / Salinas",
+    "concon": "Concon",
+    "quilpue": "Quilpue (Interior)",
+    "rancagua": "Rancagua",
+    "serena": "La Serena/Coquim.",
 }
 
 
-def render_rain_bar(mm: float, max_scale: float = 15.0, width: int = 8) -> Text:
-    """Genera una barra visual en caracteres Unicode con gradiente de color según mm."""
-    if mm <= 0.05:
-        return Text("·" * width, style="dim")
+def _iso_risk(iso_max: int) -> tuple[str, str]:
+    if iso_max >= 2800:
+        return "ALTO >2800m", PAL["red"]
+    if iso_max >= 2400:
+        return "MODERADO", PAL["yellow"]
+    return "NORMAL", PAL["green"]
 
-    ratio = min(1.0, mm / max_scale)
-    filled = int(round(ratio * width))
-    filled = max(1, min(width, filled))
-    empty = width - filled
-    bar_chars = "█" * filled + "░" * empty
 
-    if mm < 2.0:
-        color = "green"
-    elif mm < 5.0:
-        color = "cyan"
-    elif mm < 10.0:
-        color = "bright_blue"
-    elif mm < 16.0:
-        color = "bold magenta"
+def _pick_peak_info(df: pl.DataFrame) -> dict | None:
+    """Retorna la hora pico de precipitación (usando max entre IMERG P90 y ERA5 media)."""
+    if len(df) == 0:
+        return None
+    scored = df.with_columns(
+        pl.max_horizontal("imerg_1h_p90_mm", "tp_1h_mean_mm").alias("_peak_score")
+    ).sort(["_peak_score", "lead_time_hours"], descending=[True, False])
+    row = scored.row(0, named=True)
+    dt_local = row["dt_end_local"]
+    im_p50 = float(row["imerg_1h_p50_mm"]) if "imerg_1h_p50_mm" in row else 0.0
+    im_p90 = float(row["imerg_1h_p90_mm"])
+    tp_mean = float(row["tp_1h_mean_mm"])
+    return {
+        "dt_local": dt_local,
+        "day_name": SPANISH_WEEKDAYS[dt_local.weekday()],
+        "lead_h": int(row["lead_time_hours"]),
+        "im_p50": im_p50,
+        "im_p90": im_p90,
+        "tp_mean": tp_mean,
+        "intensity": max(im_p90, tp_mean),
+    }
+
+
+def _build_schedule_blocks(
+    sub: pl.DataFrame,
+    step_h: int,
+    max_h: int,
+    now_local_naive: datetime,
+) -> tuple[pl.DataFrame, datetime | None]:
+    """Agrupa el pronóstico en bloques de step_h horas, arrancando desde la hora actual si aplica."""
+    sub_local = sub.with_columns(
+        (pl.col("end_time").dt.replace_time_zone(None) + SANTIAGO_TZ_OFFSET).alias("dt_end_local")
+    )
+    min_dt = sub_local["dt_end_local"].min()
+    max_dt = sub_local["dt_end_local"].max()
+
+    in_range = (
+        isinstance(min_dt, datetime)
+        and isinstance(max_dt, datetime)
+        and min_dt <= now_local_naive <= max_dt
+    )
+    if in_range:
+        cutoff = now_local_naive - timedelta(hours=step_h)
+        filtered = sub_local.filter(pl.col("dt_end_local") >= cutoff)
+        if len(filtered) > 0:
+            sub_local = filtered.head(max_h)
+        else:
+            sub_local = sub_local.filter(pl.col("lead_time_hours") <= max_h)
     else:
-        color = "bold red on #330000"
+        sub_local = sub_local.filter(pl.col("lead_time_hours") <= max_h)
 
-    return Text(bar_chars, style=color)
+    sub_h = sub_local.with_columns(
+        ((pl.col("lead_time_hours") - 1) // step_h).alias("block_id")
+    )
+    blocks = sub_h.group_by("block_id").agg([
+        pl.col("end_time").last().alias("end_time"),
+        pl.col("dt_end_local").last().alias("dt_end_local"),
+        pl.col("lead_time_hours").last().alias("lead_h"),
+        pl.col("tp_1h_mean_mm").sum().round(1).alias("tp_mean"),
+        pl.col("imerg_1h_p50_mm").sum().round(1).alias("im_p50"),
+        pl.col("imerg_1h_p90_mm").sum().round(1).alias("im_p90"),
+        pl.col("imerg_1h_p90_mm").max().round(1).alias("im_peak1h"),
+        pl.col("temp_5km_p50_c").mean().round(1).alias("t5_c"),
+        pl.col("iso0_5km_m").mean().round(0).cast(pl.Int64).alias("iso0_m"),
+        pl.col("gust_kmh").max().round(1).alias("gust"),
+        pl.col("pressure_p50_hpa").min().round(1).alias("pres"),
+    ]).sort("lead_h")
+
+    active_dt: datetime | None = None
+    if in_range and len(blocks) > 0:
+        for r in blocks.iter_rows(named=True):
+            if r["dt_end_local"] >= now_local_naive:
+                active_dt = r["dt_end_local"]
+                break
+
+    return blocks, active_dt
 
 
-def _display_wn3_mobile(
+def _build_daily_df(sub: pl.DataFrame) -> pl.DataFrame:
+    return (
+        sub.with_columns((pl.col("end_time") + SANTIAGO_TZ_OFFSET).dt.date().alias("fecha_local"))
+        .group_by("fecha_local")
+        .agg([
+            pl.col("tp_1h_mean_mm").sum().round(1).alias("era5_mm"),
+            pl.col("imerg_1h_p90_mm").sum().round(1).alias("im90_mm"),
+            pl.col("temp_5km_p50_c").min().round(0).cast(pl.Int64).alias("t_min"),
+            pl.col("temp_5km_p50_c").max().round(0).cast(pl.Int64).alias("t_max"),
+            pl.col("gust_kmh").max().round(0).cast(pl.Int64).alias("gust_max"),
+        ])
+        .sort("fecha_local")
+    )
+
+
+def _render_storm_mobile(
+    c: Console,
     sub: pl.DataFrame,
     raw_df: pl.DataFrame,
     preset: dict,
     clean_key: str,
     elev_m: int,
     init_str: str,
+    max_lead: int,
     tp_cum_mean: float,
     tp_cum_p75: float,
     imerg_cum_mean: float,
     imerg_cum_p90: float,
-    peak_row: dict,
-    peak_dt_local: datetime,
-    peak_day_name: str,
+    peak_global: dict,
+    peak_next: dict | None,
+    peak_passed: bool,
+    rem_info: dict | None,
     iso_min: int,
     iso_max: int,
     max_gust: float,
     min_pres: float,
     t5_min: float,
     t5_max: float,
+    now_local_naive: datetime,
     hours: int | None = None,
-    hourly: bool = False,
-):
-    """Renderizado compacto de WeatherNext 3.0 optimizado para celulares (<60 columnas)."""
-    header_text = Text()
-    header_text.append("WEATHERNEXT 3.0 [Mobile 1h]\n", style="bold cyan")
-    header_text.append(f"{preset['name']} • ~{elev_m}m\n", style="bold yellow")
-    header_text.append(f"Corrida: {init_str} • 250 miembros", style="dim")
-    console.print(Panel(header_text, border_style="cyan", box=box.ROUNDED))
-
-    iso_risk_tag = "ALTO (>2800m)" if iso_max >= 2800 else ("MODERADO" if iso_max >= 2400 else "NORMAL")
-    iso_risk_style = "bold red" if iso_max >= 2800 else ("bold yellow" if iso_max >= 2400 else "bold green")
-
-    summary_text = Text()
-    summary_text.append(f"Acumulado ({sub['lead_time_hours'].max()}h • 250m):\n", style="bold cyan")
-    summary_text.append(f"  • ERA5-Head (10km):  {tp_cum_mean:>5.1f} mm ", style="bold white")
-    summary_text.append(f"(P75: {tp_cum_p75:.1f})\n", style="dim")
-    summary_text.append(f"  • IMERG Satélite:    {imerg_cum_mean:>5.1f} mm ", style="bold magenta")
-    summary_text.append(f"(P90: {imerg_cum_p90:.1f})\n\n", style="dim")
-
-    summary_text.append("Pico Horario (1h):\n", style="bold yellow")
-    summary_text.append(f"  • {peak_day_name} {peak_dt_local.strftime('%d/%m %H:%M CLT')} (+{peak_row['lead_time_hours']}h)\n", style="bold white")
-    summary_text.append(f"  • Intensidad: {peak_row['imerg_1h_p90_mm']:.1f} mm/h (ERA: {peak_row['tp_1h_mean_mm']:.1f})\n\n", style="bold white")
-
-    summary_text.append("Mesoescala & Termodinámica:\n", style="bold bright_blue")
-    summary_text.append(f"  • Temp 5km: {t5_min:.1f}°C a {t5_max:.1f}°C\n", style="bold white")
-    summary_text.append(f"  • Iso 0°C:  {iso_min}–{iso_max} m (", style="bold white")
-    summary_text.append(f"{iso_risk_tag}", style=iso_risk_style)
-    summary_text.append(")\n", style="bold white")
-    summary_text.append(f"  • Ráfagas:  {max_gust:.1f} km/h | Pres: {min_pres:.1f} hPa", style="bold white")
-
-    console.print(Panel(summary_text, title="[bold]SÍNTESIS MESOESCALA WN3[/bold]", border_style="cyan", box=box.ROUNDED))
-
-    daily = sub.with_columns(
-        (pl.col("end_time") + SANTIAGO_TZ_OFFSET).dt.date().alias("fecha_local")
-    ).group_by("fecha_local").agg([
-        pl.col("tp_1h_mean_mm").sum().round(1).alias("era5_mm"),
-        pl.col("imerg_1h_p90_mm").sum().round(1).alias("im90_mm"),
-        pl.col("temp_5km_p50_c").min().round(0).cast(pl.Int64).alias("t_min"),
-        pl.col("temp_5km_p50_c").max().round(0).cast(pl.Int64).alias("t_max"),
-    ]).sort("fecha_local")
-
-    daily_table = Table(
-        title="Resumen por Día",
-        box=box.ROUNDED,
-        header_style="bold magenta",
-        padding=(0, 1),
-        expand=True,
+    hourly: bool = True,
+) -> None:
+    """Renderizado compacto (<50 cols) estilo Omarchy Cyber HUD."""
+    date_title = format_date_title(now_local_naive.date())
+    print_header(
+        c,
+        preset_name=preset["name"],
+        region=preset["region"],
+        date_title=date_title,
+        init_str=init_str,
+        is_mobile=True,
+        subtitle=f"SINOPTICO ~{elev_m}M",
     )
-    daily_table.add_column("Día", style="bold white", width=11, no_wrap=True)
-    daily_table.add_column("ERA5 / IM90", justify="right", style="bold cyan", width=13, no_wrap=True)
-    daily_table.add_column("T°5k", justify="center", width=8, no_wrap=True)
-    daily_table.add_column("Gráf", justify="center", width=6, no_wrap=True)
+
+    iso_tag, iso_col = _iso_risk(iso_max)
+    syn = Text()
+    syn.append(f"ERA5 ({max_lead}h) ", style=f"bold {PAL['cyan']}")
+    syn.append(f"{tp_cum_mean:5.1f} mm ", style=f"bold {PAL['fg']}")
+    syn.append(f"(P75 {tp_cum_p75:.1f})\n", style=PAL["dim_fg"])
+
+    syn.append("IMERG Sat  ", style=f"bold {PAL['magenta']}")
+    syn.append(f"{imerg_cum_mean:5.1f} mm ", style=f"bold {PAL['fg']}")
+    syn.append(f"(P90 {imerg_cum_p90:.1f})\n", style=PAL["dim_fg"])
+
+    if rem_info is not None:
+        syn.append(f"RESTA {rem_info['hours']:>3d}h ", style=f"bold {PAL['green']}")
+        syn.append(f"{rem_info['tp_mean']:5.1f} mm ", style=f"bold {PAL['fg']}")
+        syn.append(f"(IM90 {rem_info['im_p90']:.1f})\n", style=PAL["dim_fg"])
+
+    if peak_passed:
+        syn.append("PROX PICO  ", style=f"bold {PAL['yellow']}")
+        if peak_next is not None and peak_next["intensity"] >= 0.1:
+            syn.append(
+                f"{peak_next['day_name']} {peak_next['dt_local'].strftime('%d/%m %Hh')} ",
+                style=PAL["fg"],
+            )
+            syn.append(f"{peak_next['intensity']:.1f}mm/h\n", style=f"bold {PAL['magenta']}")
+        else:
+            syn.append("Sin lluvia restante\n", style=PAL["green"])
+        syn.append("PICO RUN   ", style=PAL["dim_fg"])
+        syn.append(
+            f"{peak_global['day_name']} {peak_global['dt_local'].strftime('%d/%m %Hh')} "
+            f"{peak_global['intensity']:.1f}mm/h (paso)\n",
+            style=PAL["dim_fg"],
+        )
+    else:
+        syn.append("PICO 1H    ", style=f"bold {PAL['yellow']}")
+        syn.append(
+            f"{peak_global['day_name']} {peak_global['dt_local'].strftime('%d/%m %Hh')} ",
+            style=PAL["fg"],
+        )
+        syn.append(f"{peak_global['intensity']:.1f}mm/h\n", style=f"bold {PAL['magenta']}")
+
+    syn.append("TEMP 5KM   ", style=f"bold {PAL['blue']}")
+    syn.append(f"{t5_min:.0f}°", style=f"bold {temp_color(t5_min)}")
+    syn.append("..", style=PAL["dim_fg"])
+    syn.append(f"{t5_max:.0f}°C  ", style=f"bold {temp_color(t5_max)}")
+    syn.append(f"RAF {max_gust:.0f}k  {min_pres:.0f}hPa\n", style=PAL["dim_fg"])
+
+    syn.append("ISO 0°C    ", style=f"bold {PAL['blue']}")
+    syn.append(f"{iso_min}..{iso_max}m ", style=f"bold {PAL['fg']}")
+    syn.append_text(badge(iso_tag, iso_col, invert=True))
+
+    c.print(Panel(
+        syn,
+        title=panel_title("01", "SINTESIS MESOESCALA", PAL["cyan"]),
+        title_align="left",
+        border_style=PAL["muted"],
+        box=box.SQUARE,
+        padding=(0, 1),
+    ))
+
+    daily = _build_daily_df(sub)
+    dt = Table(box=None, header_style=f"bold {PAL['blue']}", padding=(0, 1), pad_edge=False, expand=True)
+    dt.add_column("Dia", style=f"bold {PAL['fg']}", no_wrap=True)
+    dt.add_column("ERA/IM90", justify="right", style=PAL["cyan"], no_wrap=True)
+    dt.add_column("T5k", justify="center", no_wrap=True)
+    dt.add_column("Bar", justify="center", no_wrap=True)
 
     for d in daily.iter_rows(named=True):
         f = d["fecha_local"]
         dia_str = f"{SPANISH_WEEKDAYS[f.weekday()]} {f.day:02d}/{f.month:02d}"
         era_val = d["era5_mm"]
         im90_val = d["im90_mm"]
-        p_str = f"{era_val:4.1f}/{im90_val:4.1f}"
-        t_str = f"{d['t_min']}..{d['t_max']}°"
-        bar = render_rain_bar(era_val, max_scale=25.0, width=5)
-        daily_table.add_row(dia_str, p_str, t_str, bar)
-
-    daily_table.add_section()
-    daily_table.add_row(
-        "[bold white]TOTAL[/bold white]",
-        f"[bold cyan]{tp_cum_mean:4.1f}[/bold cyan]/[bold magenta]{imerg_cum_p90:4.1f}[/bold magenta]",
-        f"{t5_min:.0f}..{t5_max:.0f}°",
+        dt.add_row(
+            dia_str,
+            f"{era_val:4.1f}/{im90_val:4.1f}",
+            Text(f"{d['t_min']}..{d['t_max']}°", style=temp_color(float(d["t_max"]))),
+            render_rain_bar(era_val, max_scale=25.0, width=5),
+        )
+    dt.add_section()
+    dt.add_row(
+        Text("TOTAL", style=f"bold {PAL['fg']}"),
+        Text(f"{tp_cum_mean:4.1f}/{imerg_cum_p90:4.1f}", style=f"bold {PAL['cyan']}"),
+        Text(f"{t5_min:.0f}..{t5_max:.0f}°", style=PAL["dim_fg"]),
         "",
     )
-    console.print(daily_table)
-
-    basin_keys = ["poniente", "casa", "trabajo", "pie_andino", "maipo", "cordillera", "renaca", "vina", "concon", "quilpue", "rancagua"]
-    short_names = {
-        "poniente": "Stgo Centro",
-        "casa": "Ñuñoa (Casa)",
-        "trabajo": "Las Condes",
-        "pie_andino": "Pie Andino",
-        "maipo": "S.J. Maipo",
-        "cordillera": "Farellones",
-        "renaca": "Reñaca",
-        "vina": "Viña d. Mar",
-        "concon": "Concón",
-        "quilpue": "Quilpué",
-        "rancagua": "Rancagua",
-    }
-
-    basin_table = Table(
-        title="Gradiente Cuenca & Costa WN3",
-        box=box.ROUNDED,
-        header_style="bold cyan",
+    c.print(Panel(
+        dt,
+        title=panel_title("02", "RESUMEN DIARIO", PAL["magenta"]),
+        title_align="left",
+        border_style=PAL["muted"],
+        box=box.SQUARE,
         padding=(0, 1),
-        expand=True,
-    )
-    basin_table.add_column("Zona", style="bold white", width=14, no_wrap=True)
-    basin_table.add_column("ERA5", justify="right", style="bold cyan", width=7, no_wrap=True)
-    basin_table.add_column("IM90", justify="right", style="bold magenta", width=7, no_wrap=True)
-    basin_table.add_column("T°5k", justify="center", width=8, no_wrap=True)
+    ))
 
-    for bk in basin_keys:
+    bt = Table(box=None, header_style=f"bold {PAL['blue']}", padding=(0, 1), pad_edge=False, expand=True)
+    bt.add_column("Zona", style=PAL["fg"], no_wrap=True)
+    bt.add_column("ERA5", justify="right", style=PAL["cyan"], no_wrap=True)
+    bt.add_column("IM90", justify="right", style=PAL["magenta"], no_wrap=True)
+    bt.add_column("T5k", justify="right", no_wrap=True)
+
+    for bk in BASIN_KEYS_MOBILE:
         bp = PRESETS[bk]
-        c5 = bp["target_5km"]
+        c5 = bp["coord"]
         bsub = raw_df.filter(
             (pl.col("lat").round(2) == round(c5[0], 2))
             & (pl.col("lon").round(2) == round(c5[1], 2))
@@ -297,48 +324,41 @@ def _display_wn3_mobile(
         b_im_90 = float(bsub["imerg_1h_p90_mm"].sum())
         b_tmin = float(bsub["temp_5km_p50_c"].min())
         b_tmax = float(bsub["temp_5km_p50_c"].max())
-        marker = ">" if bk == clean_key else " "
-        name_fmt = f"{marker}{short_names.get(bk, bp['name'][:12])}"
-        basin_table.add_row(
-            name_fmt,
-            f"{b_tp:5.1f}",
-            f"{b_im_90:5.1f}",
-            f"{b_tmin:2.0f}..{b_tmax:2.0f}°",
+        is_sel = bk == clean_key
+        marker = "▶" if is_sel else " "
+        z_style = f"bold {PAL['yellow']}" if is_sel else PAL["fg"]
+        bt.add_row(
+            Text(f"{marker}{BASIN_SHORT_MOBILE.get(bk, bp['name'][:11])}", style=z_style),
+            f"{b_tp:4.1f}",
+            f"{b_im_90:4.1f}",
+            Text(f"{b_tmin:2.0f}..{b_tmax:2.0f}°", style=temp_color(b_tmax)),
         )
-    console.print(basin_table)
-
-    step_h = 1 if (hourly or (hours is not None and hours <= 36)) else 3
-    max_h = hours if hours is not None else (36 if hourly else 48)
-    sub_h = sub.filter(pl.col("lead_time_hours") <= max_h).with_columns(
-        ((pl.col("lead_time_hours") - 1) // step_h).alias("block_id")
-    )
-    blocks = sub_h.group_by("block_id").agg([
-        pl.col("end_time").last().alias("end_time"),
-        pl.col("lead_time_hours").last().alias("lead_h"),
-        pl.col("tp_1h_mean_mm").sum().round(1).alias("tp_mean"),
-        pl.col("imerg_1h_p90_mm").sum().round(1).alias("im_p90"),
-        pl.col("temp_5km_p50_c").mean().round(0).cast(pl.Int64).alias("t5_c"),
-        pl.col("iso0_5km_m").mean().round(0).cast(pl.Int64).alias("iso0_m"),
-        pl.col("gust_kmh").max().round(0).cast(pl.Int64).alias("gust"),
-    ]).sort("lead_h")
-
-    sched_table = Table(
-        title=f"Cronograma {max_h}h (Pasos {step_h}h)",
-        box=box.ROUNDED,
-        header_style="bold cyan",
+    c.print(Panel(
+        bt,
+        title=panel_title("03", "GRADIENTE CUENCA", PAL["cyan"]),
+        title_align="left",
+        border_style=PAL["muted"],
+        box=box.SQUARE,
         padding=(0, 1),
-        pad_edge=False,
-    )
-    sched_table.add_column("Hora", style="bold white", no_wrap=True)
-    sched_table.add_column("ERA/IM", justify="right", style="bold cyan", no_wrap=True)
-    sched_table.add_column("T°/Iso0", justify="center", no_wrap=True)
-    sched_table.add_column("Ráf", justify="right", no_wrap=True)
-    sched_table.add_column("Bar", justify="center", no_wrap=True)
+    ))
+
+    step_h = 1 if hourly else 3
+    max_h = hours if hours is not None else (36 if hourly else 48)
+    blocks, active_dt = _build_schedule_blocks(sub, step_h=step_h, max_h=max_h, now_local_naive=now_local_naive)
+
+    st = Table(box=None, header_style=f"bold {PAL['blue']}", padding=(0, 1), pad_edge=False, expand=True)
+    st.add_column("Hora", style=PAL["fg"], no_wrap=True)
+    st.add_column("ERA/IM", justify="right", style=PAL["cyan"], no_wrap=True)
+    st.add_column("T/Iso0", justify="center", no_wrap=True)
+    st.add_column("Raf", justify="right", style=PAL["dim_fg"], no_wrap=True)
+    st.add_column("Bar", justify="center", no_wrap=True)
 
     for r in blocks.iter_rows(named=True):
-        ft_local = r["end_time"] + SANTIAGO_TZ_OFFSET
+        ft_local = r["dt_end_local"]
         day_name = SPANISH_WEEKDAYS[ft_local.weekday()]
-        local_str = f"{day_name} {ft_local.day:02d} {ft_local.hour:02d}h"
+        is_now = active_dt is not None and ft_local == active_dt
+        prefix = "▶" if is_now else " "
+        local_str = f"{prefix}{day_name} {ft_local.day:02d} {ft_local.hour:02d}h"
         tp_m = r["tp_mean"]
         im_90 = r["im_p90"]
         bar = render_rain_bar(tp_m, max_scale=4.0 * step_h, width=3)
@@ -346,17 +366,32 @@ def _display_wn3_mobile(
         iso0 = int(r["iso0_m"])
         is_rainy = tp_m >= 0.25 or im_90 >= 1.0
         if is_rainy:
-            iso_style = "bold red" if iso0 >= 2800 else ("yellow" if iso0 >= 2400 else "cyan")
-            t_iso = Text(f"{r['t5_c']:2.0f}°/{iso0:4d}m", style=iso_style)
+            _, iso_c = _iso_risk(iso0)
+            t_iso = Text(f"{r['t5_c']:2.0f}°/{iso0:4d}m", style=f"bold {iso_c}")
         else:
-            t_iso = Text(f"{r['t5_c']:2.0f}°/  -  ", style="dim")
-        sched_table.add_row(local_str, rain_str, t_iso, f"{r['gust']:2.0f}k", bar)
-    console.print(sched_table)
+            t_iso = Text(f"{r['t5_c']:2.0f}°/  -  ", style=PAL["dim_fg"])
+        st.add_row(
+            Text(local_str, style=f"bold {PAL['yellow']}" if is_now else PAL["fg"]),
+            rain_str,
+            t_iso,
+            f"{r['gust']:2.0f}k",
+            bar,
+        )
+
+    c.print(Panel(
+        st,
+        title=panel_title("04", f"CRONOGRAMA {max_h}H • {step_h}H", PAL["blue"]),
+        title_align="left",
+        border_style=PAL["muted"],
+        box=box.SQUARE,
+        padding=(0, 1),
+    ))
     if len(sub) > max_h:
-        console.print(f"[dim]Mostrando {max_h}h de {int(sub['lead_time_hours'].max())}h. Ver más: '--hours 168'[/dim]\n")
+        c.print(f"[{PAL['dim_fg']}]Mostrando {max_h}h de {max_lead}h. Ver todo: --hours 168[/]")
 
 
-def _display_wn3_desktop(
+def _render_storm_desktop(
+    c: Console,
     sub: pl.DataFrame,
     raw_df: pl.DataFrame,
     preset: dict,
@@ -366,98 +401,159 @@ def _display_wn3_desktop(
     lon_10k: float,
     elev_m: int,
     init_str: str,
+    max_lead: int,
     tp_cum_mean: float,
     tp_cum_p75: float,
     imerg_cum_mean: float,
     imerg_cum_p90: float,
-    peak_row: dict,
-    peak_dt_local: datetime,
-    peak_day_name: str,
+    peak_global: dict,
+    peak_next: dict | None,
+    peak_passed: bool,
+    rem_info: dict | None,
     iso_min: int,
     iso_max: int,
     max_gust: float,
     min_pres: float,
     t5_min: float,
     t5_max: float,
+    now_local_naive: datetime,
     hours: int | None = None,
-    hourly: bool = False,
-):
-    """Renderizado completo de WeatherNext 3.0 para terminales de escritorio (>=80 columnas)."""
-    header_text = Text()
-    header_text.append("WEATHERNEXT 3.0 (HIGH-RES 5km / 10km • PASO 1h • 250 MIEMBROS)\n", style="bold cyan")
-    header_text.append(f"Ubicación: {preset['name']} ({preset['desc']} • Cota ~{elev_m}m)\n", style="bold yellow")
-    header_text.append(
-        f"Celda 5km (T°): ({target_5km[0]:.2f}°, {target_5km[1]:.2f}°) | Celda 10km: ({lat_10k:.2f}°, {lon_10k:.2f}°) | Corrida: {init_str}",
-        style="dim",
+    hourly: bool = True,
+) -> None:
+    """Renderizado extendido (>=108 cols) estilo Omarchy Cyber HUD."""
+    date_title = format_date_title(now_local_naive.date())
+    print_header(
+        c,
+        preset_name=preset["name"],
+        region=f"{preset['region']} (~{elev_m}m)",
+        date_title=date_title,
+        init_str=init_str,
+        is_mobile=False,
+        subtitle="SINOPTICO 5KM/10KM",
     )
-    console.print(Panel(header_text, border_style="cyan", box=box.ROUNDED))
 
-    max_lead = int(sub["lead_time_hours"].max())
+    iso_tag, iso_col = _iso_risk(iso_max)
+
+    accum_txt = Text()
+    accum_txt.append("ERA5 (10km):  ", style=f"bold {PAL['cyan']}")
+    accum_txt.append(f"{tp_cum_mean:5.1f} mm ", style=f"bold {PAL['fg']}")
+    if rem_info is not None:
+        accum_txt.append(f"(P75 {tp_cum_p75:.1f} | Resta {rem_info['tp_mean']:.1f})\n", style=PAL["dim_fg"])
+    else:
+        accum_txt.append(f"(P75 {tp_cum_p75:.1f} mm)\n", style=PAL["dim_fg"])
+    accum_txt.append("IMERG (10km): ", style=f"bold {PAL['magenta']}")
+    accum_txt.append(f"{imerg_cum_mean:5.1f} mm ", style=f"bold {PAL['fg']}")
+    if rem_info is not None:
+        accum_txt.append(f"(P90 {imerg_cum_p90:.1f} | Resta {rem_info['im_p90']:.1f})\n", style=PAL["dim_fg"])
+    else:
+        accum_txt.append(f"(P90 {imerg_cum_p90:.1f} mm)\n", style=PAL["dim_fg"])
+    accum_txt.append(
+        f"5km ({target_5km[0]:.2f},{target_5km[1]:.2f}) | 10km ({lat_10k:.2f},{lon_10k:.2f})",
+        style=PAL["dim_fg"],
+    )
+
     card_accum = Panel(
-        f"[bold cyan]ERA5-Head (10km Media 250m):[/bold cyan] [bold white]{tp_cum_mean:.1f} mm[/bold white] [dim](P75: {tp_cum_p75:.1f} mm)[/dim]\n"
-        f"[bold magenta]IMERG-Satélite (10km Media):[/bold magenta] [bold white]{imerg_cum_mean:.1f} mm[/bold white] [dim](Suma P90: {imerg_cum_p90:.1f} mm)[/dim]\n"
-        f"[dim]Horizonte: {max_lead} horas (paso de 1h continuo)[/dim]",
-        title=f"Acumulado {max_lead}h (250 Trayectorias WN3)",
-        border_style="cyan",
-        box=box.ROUNDED,
+        accum_txt,
+        title=panel_title("01", f"ACUMULADO {max_lead}H", PAL["cyan"]),
+        title_align="left",
+        border_style=PAL["muted"],
+        box=box.SQUARE,
+        padding=(0, 1),
     )
 
-    iso_risk_tag = "ALTO (>2800m)" if iso_max >= 2800 else ("MODERADO" if iso_max >= 2400 else "NORMAL (Nieve Andina)")
-    iso_risk_style = "bold red" if iso_max >= 2800 else ("bold yellow" if iso_max >= 2400 else "bold green")
+    meso_txt = Text()
+    if peak_passed:
+        meso_txt.append("Prox 1h: ", style=f"bold {PAL['yellow']}")
+        if peak_next is not None and peak_next["intensity"] >= 0.1:
+            meso_txt.append(
+                f"{peak_next['day_name']} {peak_next['dt_local'].strftime('%d/%m %H:%M')} (+{peak_next['lead_h']}h) ",
+                style=PAL["fg"],
+            )
+            meso_txt.append(f"{peak_next['intensity']:.1f} mm/h\n", style=f"bold {PAL['magenta']}")
+        else:
+            meso_txt.append("Sin lluvia restante\n", style=PAL["green"])
+        meso_txt.append("PicoRun: ", style=PAL["dim_fg"])
+        meso_txt.append(
+            f"{peak_global['day_name']} {peak_global['dt_local'].strftime('%d/%m %H:%M')} "
+            f"(paso) {peak_global['intensity']:.1f} mm/h\n",
+            style=PAL["dim_fg"],
+        )
+    else:
+        meso_txt.append("Pico 1h: ", style=f"bold {PAL['magenta']}")
+        meso_txt.append(
+            f"{peak_global['day_name']} {peak_global['dt_local'].strftime('%d/%m %H:%M')} (+{peak_global['lead_h']}h) ",
+            style=PAL["fg"],
+        )
+        meso_txt.append(
+            f"{peak_global['im_p50']:.1f}/{peak_global['im_p90']:.1f} mm/h\n",
+            style=f"bold {PAL['yellow']}",
+        )
+    meso_txt.append("T5k: ", style=f"bold {PAL['cyan']}")
+    meso_txt.append(f"{t5_min:.0f}..{t5_max:.0f}°C ", style=f"bold {temp_color(t5_max)}")
+    meso_txt.append("| Iso0: ", style=PAL["dim_fg"])
+    meso_txt.append(f"{iso_min}..{iso_max}m ", style=f"bold {PAL['fg']}")
+    meso_txt.append_text(badge(iso_tag, iso_col, invert=True))
+    meso_txt.append("\n")
+    meso_txt.append("Raf P90: ", style=f"bold {PAL['blue']}")
+    meso_txt.append(f"{max_gust:.1f} km/h  ", style=f"bold {PAL['fg']}")
+    meso_txt.append(f"| Pres Min: {min_pres:.1f} hPa", style=PAL["dim_fg"])
+
     card_meso = Panel(
-        f"[bold magenta]Hora Pico (1h):[/bold magenta] {peak_day_name} {peak_dt_local.strftime('%d/%m %H:%M CLT')} (+{peak_row['lead_time_hours']}h) • "
-        f"[bold]P50: {peak_row['imerg_1h_p50_mm']:.1f} mm/h | P90: {peak_row['imerg_1h_p90_mm']:.1f} mm/h[/bold]\n"
-        f"[bold cyan]Temp 5km (Station-Head):[/bold cyan] {t5_min:.1f}°C a {t5_max:.1f}°C | "
-        f"[bold]Iso 0°C:[/bold] {iso_min}–{iso_max} m ([{iso_risk_style}]{iso_risk_tag}[/{iso_risk_style}])\n"
-        f"[bold]Ráfagas P90 (100m):[/bold] {max_gust:.1f} km/h | [bold]Presión Mín:[/bold] {min_pres:.1f} hPa",
-        title="Mesoescala 5 km & Intensidad Horaria (1h)",
-        border_style="cyan",
-        box=box.ROUNDED,
+        meso_txt,
+        title=panel_title("02", "MESOESCALA & PICO 1H", PAL["magenta"]),
+        title_align="left",
+        border_style=PAL["muted"],
+        box=box.SQUARE,
+        padding=(0, 1),
     )
 
     grid = Table.grid(expand=True, padding=(0, 1))
     grid.add_column(ratio=1)
     grid.add_column(ratio=1)
     grid.add_row(card_accum, card_meso)
-    console.print(grid)
+    c.print(grid)
 
-    basin_keys = [
-        "poniente", "casa", "trabajo", "pie_andino", "maipo", "cordillera",
-        "renaca", "vina", "concon", "quilpue", "rancagua", "serena",
-    ]
-    short_names = {
-        "poniente": "Stgo Centro/Pon.",
-        "casa": "Ñuñoa (Casa)",
-        "trabajo": "Las Condes",
-        "pie_andino": "Pie Andino(Reina)",
-        "maipo": "San José de Maipo",
-        "cordillera": "Farellones(2400m)",
-        "renaca": "Reñaca (Playa)",
-        "vina": "Viña / Salinas",
-        "concon": "Concón",
-        "quilpue": "Quilpué (Interior)",
-        "rancagua": "Rancagua",
-        "serena": "La Serena/Coquim.",
-    }
+    daily = _build_daily_df(sub)
+    dt = Table(box=None, header_style=f"bold {PAL['blue']}", padding=(0, 1), pad_edge=False, expand=True)
+    dt.add_column("Dia", style=f"bold {PAL['fg']}", no_wrap=True)
+    dt.add_column("ERA5 (mm)", justify="right", style=PAL["cyan"], no_wrap=True)
+    dt.add_column("IMERG P90", justify="right", style=PAL["magenta"], no_wrap=True)
+    dt.add_column("Temp 5km", justify="center", no_wrap=True)
+    dt.add_column("Raf Max", justify="right", style=PAL["dim_fg"], no_wrap=True)
+    dt.add_column("Intensidad", justify="left", no_wrap=True)
 
-    basin_table = Table(
-        title=f"Gradiente Topográfico Chile Central WN3 (Celdas 5 km & 10 km • {max_lead}h)",
-        box=box.SIMPLE_HEAVY,
-        header_style="bold cyan",
+    for d in daily.iter_rows(named=True):
+        f = d["fecha_local"]
+        dia_str = f"{SPANISH_WEEKDAYS[f.weekday()]} {f.day:02d}/{f.month:02d}"
+        dt.add_row(
+            dia_str,
+            f"{d['era5_mm']:5.1f}",
+            f"{d['im90_mm']:5.1f}",
+            Text(f"{d['t_min']:2d}..{d['t_max']:2d}°C", style=temp_color(float(d["t_max"]))),
+            f"{d['gust_max']:3d} km/h",
+            render_rain_bar(d["era5_mm"], max_scale=25.0, width=10),
+        )
+    c.print(Panel(
+        dt,
+        title=panel_title("03", "RESUMEN DIARIO", PAL["yellow"]),
+        title_align="left",
+        border_style=PAL["muted"],
+        box=box.SQUARE,
         padding=(0, 1),
-        pad_edge=False,
-    )
-    basin_table.add_column("Zona", style="bold white", no_wrap=True)
-    basin_table.add_column("5km", style="dim", no_wrap=True)
-    basin_table.add_column("TP(mm)", justify="right", style="bold cyan", no_wrap=True)
-    basin_table.add_column("IM_M/P90", justify="right", style="magenta", no_wrap=True)
-    basin_table.add_column("Pk1h", justify="right", style="bold yellow", no_wrap=True)
-    basin_table.add_column("T°5km", justify="right", no_wrap=True)
-    basin_table.add_column("Vto", justify="right", no_wrap=True)
+    ))
 
-    for bk in basin_keys:
+    bt = Table(box=None, header_style=f"bold {PAL['blue']}", padding=(0, 1), pad_edge=False, expand=True)
+    bt.add_column("Zona", style=PAL["fg"], no_wrap=True)
+    bt.add_column("Celda 5km", style=PAL["dim_fg"], no_wrap=True)
+    bt.add_column("ERA5 (mm)", justify="right", style=PAL["cyan"], no_wrap=True)
+    bt.add_column("IM M/P90", justify="right", style=PAL["magenta"], no_wrap=True)
+    bt.add_column("Pico 1h", justify="right", style=f"bold {PAL['yellow']}", no_wrap=True)
+    bt.add_column("Temp 5km", justify="right", no_wrap=True)
+    bt.add_column("Vto 100m", justify="right", style=PAL["dim_fg"], no_wrap=True)
+
+    for bk in BASIN_KEYS_DESKTOP:
         bp = PRESETS[bk]
-        c5 = bp["target_5km"]
+        c5 = bp["coord"]
         bsub = raw_df.filter(
             (pl.col("lat").round(2) == round(c5[0], 2))
             & (pl.col("lon").round(2) == round(c5[1], 2))
@@ -471,115 +567,101 @@ def _display_wn3_desktop(
         b_tmin = float(bsub["temp_5km_p50_c"].min())
         b_tmax = float(bsub["temp_5km_p50_c"].max())
         b_w100 = float(bsub["wind_100m_p90_kmh"].max())
-        marker = ">" if bk == clean_key else " "
-        basin_table.add_row(
-            f"{marker}{short_names.get(bk, bp['name'][:17])}",
+        is_sel = bk == clean_key
+        marker = "▶" if is_sel else " "
+        z_style = f"bold {PAL['yellow']}" if is_sel else PAL["fg"]
+        bt.add_row(
+            Text(f"{marker} {BASIN_SHORT_DESKTOP.get(bk, bp['name'][:18])}", style=z_style),
             f"{c5[0]:.2f},{c5[1]:.2f}",
             f"{b_tp:5.1f}",
-            f"{b_im_m:4.1f}/{b_im_90:3.0f}",
+            f"{b_im_m:4.1f}/{b_im_90:4.1f}",
             f"{b_pk1h:4.1f}",
-            f"{b_tmin:2.0f}..{b_tmax:2.0f}°",
-            f"{b_w100:2.0f}k",
+            Text(f"{b_tmin:2.0f}..{b_tmax:2.0f}°C", style=temp_color(b_tmax)),
+            f"{b_w100:2.0f} km/h",
         )
-    console.print(basin_table)
-
-    step_h = 1 if (hourly or (hours is not None and hours <= 48)) else 3
-    max_h = hours if hours is not None else max_lead
-    sub_h = sub.filter(pl.col("lead_time_hours") <= max_h).with_columns(
-        ((pl.col("lead_time_hours") - 1) // step_h).alias("block_id")
-    )
-    blocks = sub_h.group_by("block_id").agg([
-        pl.col("end_time").last().alias("end_time"),
-        pl.col("lead_time_hours").last().alias("lead_h"),
-        pl.col("tp_1h_mean_mm").sum().round(1).alias("tp_mean"),
-        pl.col("imerg_1h_p50_mm").sum().round(1).alias("im_p50"),
-        pl.col("imerg_1h_p90_mm").sum().round(1).alias("im_p90"),
-        pl.col("imerg_1h_p90_mm").max().round(1).alias("im_peak1h"),
-        pl.col("temp_5km_p50_c").mean().round(1).alias("t5_c"),
-        pl.col("iso0_5km_m").mean().round(0).cast(pl.Int64).alias("iso0_m"),
-        pl.col("gust_kmh").max().round(1).alias("gust"),
-        pl.col("pressure_p50_hpa").min().round(1).alias("pres"),
-    ]).sort("lead_h")
-
-    sched_table = Table(
-        title=f"Cronograma Mesoescala WeatherNext 3.0 en {preset['name']} (Pasos de {step_h}h • Hora CLT)",
-        box=box.SIMPLE_HEAVY,
-        header_style="bold cyan",
+    c.print(Panel(
+        bt,
+        title=panel_title("04", f"GRADIENTE TOPOGRAFICO CHILE CENTRAL ({max_lead}H)", PAL["cyan"]),
+        title_align="left",
+        border_style=PAL["muted"],
+        box=box.SQUARE,
         padding=(0, 1),
-        pad_edge=False,
-    )
-    sched_table.add_column("Hora CLT", style="bold white", no_wrap=True)
-    sched_table.add_column("H+", justify="right", style="cyan", no_wrap=True)
-    sched_table.add_column("Bar", no_wrap=True)
-    sched_table.add_column(f"TP/IM90({step_h}h)", justify="right", style="bold cyan", no_wrap=True)
-    sched_table.add_column("Pico1h", justify="right", style="bold magenta", no_wrap=True)
-    sched_table.add_column("T°5k/Iso0°", justify="right", no_wrap=True)
-    sched_table.add_column("Ráf", justify="right", no_wrap=True)
-    sched_table.add_column("Pres", justify="right", no_wrap=True)
+    ))
+
+    step_h = 1 if hourly else 3
+    max_h = hours if hours is not None else (48 if hourly else max_lead)
+    blocks, active_dt = _build_schedule_blocks(sub, step_h=step_h, max_h=max_h, now_local_naive=now_local_naive)
+
+    st = Table(box=None, header_style=f"bold {PAL['blue']}", padding=(0, 1), pad_edge=False, expand=True)
+    st.add_column("Hora CLT", style=PAL["fg"], no_wrap=True)
+    st.add_column("H+", justify="right", style=PAL["dim_fg"], no_wrap=True)
+    st.add_column("Bar", no_wrap=True)
+    st.add_column(f"ERA/IM90 ({step_h}h)", justify="right", style=PAL["cyan"], no_wrap=True)
+    st.add_column("Pico 1h", justify="right", style=PAL["magenta"], no_wrap=True)
+    st.add_column("T5k / Iso0°", justify="right", no_wrap=True)
+    st.add_column("Rafaga", justify="right", style=PAL["fg"], no_wrap=True)
+    st.add_column("Presion", justify="right", style=PAL["dim_fg"], no_wrap=True)
 
     for r in blocks.iter_rows(named=True):
-        ft_local = r["end_time"] + SANTIAGO_TZ_OFFSET
+        ft_local = r["dt_end_local"]
         day_name = SPANISH_WEEKDAYS[ft_local.weekday()]
-        local_str = f"{day_name} {ft_local.day:02d} {ft_local.hour:02d}h"
-        h_str = f"+{r['lead_h']:02d}h"
+        is_now = active_dt is not None and ft_local == active_dt
+        prefix = "▶" if is_now else " "
+        local_str = f"{prefix} {day_name} {ft_local.day:02d} {ft_local.hour:02d}:00"
+        h_str = f"+{r['lead_h']:03d}h"
         tp_m = r["tp_mean"]
         im_90 = r["im_p90"]
         pk1 = r["im_peak1h"]
-        bar = render_rain_bar(tp_m, max_scale=4.0 * step_h, width=4)
-        rain_str = f"{tp_m:4.1f}/{im_90:4.1f}mm" if (tp_m >= 0.1 or im_90 >= 0.2) else "     -     "
-        pk_str = f"{pk1:4.1f}mm" if pk1 >= 0.2 else "  -   "
+        bar = render_rain_bar(tp_m, max_scale=4.0 * step_h, width=6)
+        rain_str = f"{tp_m:4.1f}/{im_90:4.1f} mm" if (tp_m >= 0.1 or im_90 >= 0.2) else "     -     "
+        pk_str = f"{pk1:4.1f} mm" if pk1 >= 0.2 else "  -   "
         is_rainy = tp_m >= 0.25 or im_90 >= 1.0
         iso0 = int(r["iso0_m"])
         if is_rainy:
-            iso_style = "bold red" if iso0 >= 2800 else ("yellow" if iso0 >= 2400 else "cyan")
-            t_iso = Text(f"{r['t5_c']:3.0f}°/{iso0:4d}m", style=iso_style)
+            _, iso_c = _iso_risk(iso0)
+            t_iso = Text(f"{r['t5_c']:4.1f}°/{iso0:4d}m", style=f"bold {iso_c}")
         else:
-            t_iso = Text(f"{r['t5_c']:3.0f}°/  -  ", style="dim")
-        sched_table.add_row(
-            local_str,
+            t_iso = Text(f"{r['t5_c']:4.1f}°/  -  ", style=PAL["dim_fg"])
+        st.add_row(
+            Text(local_str, style=f"bold {PAL['yellow']}" if is_now else PAL["fg"]),
             h_str,
             bar,
             rain_str,
             pk_str,
             t_iso,
-            f"{r['gust']:4.1f}k",
-            f"{r['pres']:6.1f}",
+            f"{r['gust']:4.1f} km/h",
+            f"{r['pres']:6.1f} hPa",
         )
-    console.print(sched_table)
+    c.print(Panel(
+        st,
+        title=panel_title("05", f"CRONOGRAMA MESOESCALA • {max_h}H • PASOS {step_h}H (CLT)", PAL["blue"]),
+        title_align="left",
+        border_style=PAL["muted"],
+        box=box.SQUARE,
+        padding=(0, 1),
+    ))
+    if len(sub) > max_h:
+        c.print(f"[{PAL['dim_fg']}]Mostrando {max_h}h de {max_lead}h. Ver todo: --hours 168 o --3h[/]")
 
 
-def display_wn3_tui(
-    location_key: str = "casa",
+def render_storm_view(
+    raw_df: pl.DataFrame,
+    init_str: str,
+    preset_key: str = "casa",
     is_mobile: bool = False,
     hours: int | None = None,
-    hourly: bool = False,
-    parquet_path: str | None = None,
-):
-    """Renderiza el dashboard de alta resolución WeatherNext 3.0 (0.05°/5km & 0.1°/10km, paso 1h, 250 miembros)."""
-    clean_key = location_key.lower().replace("-", "_")
-    wn3_path = Path(parquet_path) if parquet_path else Path("data/weathernext3_latest.parquet")
-    if not wn3_path.exists():
-        console.print(f"[bold red]Error:[/bold red] No existe {wn3_path}. Ejecuta './storm --fetch' o './weather --fetch'.")
-        sys.exit(1)
+    hourly: bool = True,
+    out_console: Console | None = None,
+) -> None:
+    """Renderiza el tablero sinóptico WeatherNext 3.0 con el estándar Omarchy Cyber HUD."""
+    c = out_console or console
+    clean_key = resolve_preset_key(preset_key)
+    sub, preset = filter_preset_df(raw_df, clean_key, out_console=c)
 
-    raw_df = pl.read_parquet(wn3_path)
-    preset = PRESETS.get(clean_key, PRESETS["casa"])
-    target_5km = preset["target_5km"]
+    target_5km = preset["coord"]
     elev_m = int(preset.get("base_elev_m", 600))
-
-    sub = raw_df.filter(
-        (pl.col("lat").round(2) == round(target_5km[0], 2))
-        & (pl.col("lon").round(2) == round(target_5km[1], 2))
-    ).sort("lead_time_hours")
-
-    if len(sub) == 0:
-        console.print(f"[bold red]Error:[/bold red] Coordenada 5 km {target_5km} no encontrada en {wn3_path.name}.")
-        sys.exit(1)
-
-    init_dt = sub["init_time"][0]
-    init_str = init_dt.strftime("%Y-%m-%d %H:%M UTC") if isinstance(init_dt, datetime) else str(init_dt)[:16]
-    lat_10k = float(sub["lat_10km"][0])
-    lon_10k = float(sub["lon_10km"][0])
+    lat_10k = float(sub["lat_10km"][0]) if "lat_10km" in sub.columns else target_5km[0]
+    lon_10k = float(sub["lon_10km"][0]) if "lon_10km" in sub.columns else target_5km[1]
 
     tp_cum_mean = float(sub["tp_1h_mean_mm"].sum()) if "tp_1h_mean_mm" in sub.columns else float(sub["tp_1h_p50_mm"].sum())
     tp_cum_p75 = float(sub["tp_1h_p75_mm"].sum()) if "tp_1h_p75_mm" in sub.columns else float(sub["tp_1h_p90_mm"].sum() * 0.75)
@@ -587,6 +669,7 @@ def display_wn3_tui(
     imerg_cum_p90 = float(sub["imerg_1h_p90_mm"].sum())
 
     sub = sub.with_columns([
+        (pl.col("end_time").dt.replace_time_zone(None) + SANTIAGO_TZ_OFFSET).alias("dt_end_local"),
         (pl.lit(float(elev_m)) + pl.col("temp_5km_p50_c") / 0.0065).clip(lower_bound=0.0).round(0).cast(pl.Int64).alias("iso0_5km_m"),
         pl.max_horizontal(
             pl.col("wind_100m_p90_kmh") * 1.05,
@@ -595,17 +678,35 @@ def display_wn3_tui(
         ).round(1).alias("gust_kmh"),
     ])
 
-    peak_row = sub.sort("imerg_1h_p90_mm", descending=True).row(0, named=True)
-    peak_dt_local = peak_row["end_time"] + SANTIAGO_TZ_OFFSET
-    peak_day_name = SPANISH_WEEKDAYS[peak_dt_local.weekday()]
+    max_lead = int(sub["lead_time_hours"].max())
+    now_local_naive = get_current_clt_time().replace(tzinfo=None)
+    min_dt = sub["dt_end_local"].min()
+    max_dt = sub["dt_end_local"].max()
+    in_range = (
+        isinstance(min_dt, datetime)
+        and isinstance(max_dt, datetime)
+        and min_dt <= now_local_naive <= max_dt
+    )
+
+    peak_global = _pick_peak_info(sub)
+    assert peak_global is not None
+    peak_passed = in_range and peak_global["dt_local"] < now_local_naive
+
+    future_sub = sub.filter(pl.col("dt_end_local") >= now_local_naive) if in_range else sub
+    peak_next = _pick_peak_info(future_sub) if peak_passed else None
+
+    rem_info = None
+    if in_range and 0 < len(future_sub) < len(sub):
+        rem_info = {
+            "hours": len(future_sub),
+            "tp_mean": float(future_sub["tp_1h_mean_mm"].sum()),
+            "im_p90": float(future_sub["imerg_1h_p90_mm"].sum()),
+        }
 
     rainy_sub = sub.filter((pl.col("tp_1h_mean_mm") >= 0.25) | (pl.col("imerg_1h_p90_mm") >= 1.0))
-    if len(rainy_sub) > 0:
-        iso_min = int(rainy_sub["iso0_5km_m"].min())
-        iso_max = int(rainy_sub["iso0_5km_m"].max())
-    else:
-        iso_min = int(sub["iso0_5km_m"].min())
-        iso_max = int(sub["iso0_5km_m"].max())
+    iso_source = rainy_sub if len(rainy_sub) > 0 else sub
+    iso_min = int(iso_source["iso0_5km_m"].min())
+    iso_max = int(iso_source["iso0_5km_m"].max())
 
     max_gust = float(sub["gust_kmh"].max())
     min_pres = float(sub["pressure_p50_hpa"].min())
@@ -613,31 +714,36 @@ def display_wn3_tui(
     t5_max = float(sub["temp_5km_p50_c"].max())
 
     if is_mobile:
-        _display_wn3_mobile(
+        _render_storm_mobile(
+            c=c,
             sub=sub,
             raw_df=raw_df,
             preset=preset,
             clean_key=clean_key,
             elev_m=elev_m,
             init_str=init_str,
+            max_lead=max_lead,
             tp_cum_mean=tp_cum_mean,
             tp_cum_p75=tp_cum_p75,
             imerg_cum_mean=imerg_cum_mean,
             imerg_cum_p90=imerg_cum_p90,
-            peak_row=peak_row,
-            peak_dt_local=peak_dt_local,
-            peak_day_name=peak_day_name,
+            peak_global=peak_global,
+            peak_next=peak_next,
+            peak_passed=peak_passed,
+            rem_info=rem_info,
             iso_min=iso_min,
             iso_max=iso_max,
             max_gust=max_gust,
             min_pres=min_pres,
             t5_min=t5_min,
             t5_max=t5_max,
+            now_local_naive=now_local_naive,
             hours=hours,
             hourly=hourly,
         )
     else:
-        _display_wn3_desktop(
+        _render_storm_desktop(
+            c=c,
             sub=sub,
             raw_df=raw_df,
             preset=preset,
@@ -647,114 +753,85 @@ def display_wn3_tui(
             lon_10k=lon_10k,
             elev_m=elev_m,
             init_str=init_str,
+            max_lead=max_lead,
             tp_cum_mean=tp_cum_mean,
             tp_cum_p75=tp_cum_p75,
             imerg_cum_mean=imerg_cum_mean,
             imerg_cum_p90=imerg_cum_p90,
-            peak_row=peak_row,
-            peak_dt_local=peak_dt_local,
-            peak_day_name=peak_day_name,
+            peak_global=peak_global,
+            peak_next=peak_next,
+            peak_passed=peak_passed,
+            rem_info=rem_info,
             iso_min=iso_min,
             iso_max=iso_max,
             max_gust=max_gust,
             min_pres=min_pres,
             t5_min=t5_min,
             t5_max=t5_max,
+            now_local_naive=now_local_naive,
             hours=hours,
             hourly=hourly,
         )
 
 
+def display_wn3_tui(
+    location_key: str = "casa",
+    is_mobile: bool = False,
+    hours: int | None = None,
+    hourly: bool = True,
+    parquet_path: str | None = None,
+) -> None:
+    """Punto de entrada programático para el analizador sinóptico WN3."""
+    raw_df, init_str = load_wn3_parquet(parquet_path=parquet_path, out_console=console)
+    render_storm_view(
+        raw_df=raw_df,
+        init_str=init_str,
+        preset_key=location_key,
+        is_mobile=is_mobile,
+        hours=hours,
+        hourly=hourly,
+        out_console=console,
+    )
+
+
 def main():
-    parser = argparse.ArgumentParser(description="WeatherNext 3.0 Storm TUI — Analizador Chile Central")
+    parser = argparse.ArgumentParser(description="WeatherNext 3.0 Storm TUI — Analizador Sinóptico Chile Central")
+    parser.add_argument("--mobile", "-m", action="store_true", help="Formato optimizado para celular (<50 columnas)")
+    parser.add_argument("--desktop", action="store_true", help="Formato amplio para escritorio (>=108 columnas)")
     parser.add_argument("--file", "-f", help="Ruta a un archivo Parquet específico", default=None)
     parser.add_argument("--hours", type=int, default=None, help="Número de horas a mostrar en el cronograma (ej: 36, 48, 168)")
-    parser.add_argument("--hourly", "-1", action="store_true", help="Mostrar cronograma hora a hora (paso de 1h)")
-    parser.add_argument("--mobile", "-m", action="store_true", help="Formato optimizado para celular / pantallas estrechas (<65 columnas)")
-    parser.add_argument("--fetch", action="store_true", help="Extraer primero la última corrida de WeatherNext 3.0")
-    parser.add_argument("--fetch-wn3", action="store_true", help="Alias retrocompatible de --fetch")
-    parser.add_argument("--wn3", "-3", action="store_true", help="Alias no-op retrocompatible (WN3 es el motor único)")
-    parser.add_argument("--wn3-mobile", "-3m", action="store_true", help="Alias retrocompatible de --mobile")
-    parser.add_argument("--source", choices=["bq", "zarr"], default=None, help="Motor de extracción: bq (BigQuery) o zarr (GCS Zarr v3)")
-    parser.add_argument("--force", action="store_true", help="Forzar re-descarga de la corrida aunque ya exista en disco")
-    parser.add_argument("--app", action="store_true", help="Abrir la App del Clima Modo Verano (weather_app.py)")
-    parser.add_argument("--desktop", action="store_true", help="Forzar vista de escritorio extendida en --app")
+    parser.add_argument("--hourly", "-1", action="store_true", help="Mostrar cronograma hora a hora (default)")
+    parser.add_argument("--3h", dest="step_3h", action="store_true", help="Agrupar cronograma en bloques de 3 horas")
+    parser.add_argument("--fetch", action="store_true", help="Extraer corrida WN3 de 168h antes de mostrar")
+    parser.add_argument("--force", action="store_true", help="Forzar re-descarga aunque ya exista en disco")
+    parser.add_argument("--source", choices=["bq", "zarr"], default=None, help="Backend de extracción: bq o zarr")
 
-    # Modos de ubicación Chile Central
-    parser.add_argument("--casa", action="store_true", help="Pronóstico para Ñuñoa (Casa)")
-    parser.add_argument("--trabajo", action="store_true", help="Pronóstico para Las Condes (Trabajo)")
-    parser.add_argument("--poniente", action="store_true", help="Pronóstico para Santiago Centro / Poniente")
-    parser.add_argument("--cordillera", action="store_true", help="Pronóstico para Precordillera / Farellones")
-    parser.add_argument("--pie-andino", action="store_true", help="Pronóstico para Pie Andino (La Reina / Peñalolén)")
-    parser.add_argument("--maipo", action="store_true", help="Pronóstico para San José de Maipo")
-    parser.add_argument("--norte", action="store_true", help="Pronóstico para Santiago Norte (Chicureo)")
-    parser.add_argument("--vina", action="store_true", help="Pronóstico para Viña del Mar / Las Salinas")
-    parser.add_argument("--renaca", action="store_true", help="Pronóstico para Reñaca")
-    parser.add_argument("--concon", action="store_true", help="Pronóstico para Concón")
-    parser.add_argument("--quilpue", action="store_true", help="Pronóstico para Quilpué")
-    parser.add_argument("--lugar", "-l", help="Alias de ubicación (casa, trabajo, poniente, pie_andino, maipo, cordillera, vina, renaca, concon, quilpue, rancagua, serena)", default=None)
+    add_location_args(parser)
 
-    normalized_argv = []
-    for arg in sys.argv[1:]:
-        if arg in ("fetch", "fetch-wn3", "casa", "trabajo", "vina", "renaca", "concon", "quilpue", "app"):
-            normalized_argv.append(f"--{arg}")
-        else:
-            normalized_argv.append(arg)
+    args = parser.parse_args()
 
-    args = parser.parse_args(normalized_argv)
-
-    if args.wn3_mobile:
-        args.mobile = True
+    if args.fetch:
+        from query_weathernext3 import extract_weathernext3_entry
+        extract_weathernext3_entry(hours=args.hours or 168, source=args.source, force=args.force)
 
     global console
-    is_mobile = args.mobile or console.width < 68
-    if is_mobile:
-        target_width = 50 if (args.mobile and console.width >= 68) else console.width
-        console = Console(width=target_width, height=console.size.height or 40)
-    elif console.width < 96:
-        console = Console(width=96, height=console.size.height or 40)
+    console, is_mobile = create_console(
+        is_mobile=args.mobile,
+        is_desktop=args.desktop,
+        current_console=console,
+    )
 
-    if args.trabajo:
-        loc = "trabajo"
-    elif args.poniente:
-        loc = "poniente"
-    elif args.cordillera:
-        loc = "cordillera"
-    elif args.pie_andino:
-        loc = "pie_andino"
-    elif args.maipo:
-        loc = "maipo"
-    elif args.norte:
-        loc = "norte"
-    elif args.vina:
-        loc = "vina"
-    elif args.renaca:
-        loc = "renaca"
-    elif args.concon:
-        loc = "concon"
-    elif args.quilpue:
-        loc = "quilpue"
-    elif args.lugar:
-        loc = args.lugar
-    else:
-        loc = "casa"
+    raw_df, init_str = load_wn3_parquet(parquet_path=args.file, out_console=console)
+    loc = resolve_location_arg(args)
 
-    if args.fetch or args.fetch_wn3:
-        from query_weathernext3 import extract_weathernext3_entry
-        extract_weathernext3_entry(hours=args.hours, source=args.source, force=args.force)
-
-    if args.app:
-        from weather_app import display_weather_app
-        app_mobile = not args.desktop
-        display_weather_app(location_key=loc, is_mobile=app_mobile)
-        return
-
-    display_wn3_tui(
-        location_key=loc,
+    render_storm_view(
+        raw_df=raw_df,
+        init_str=init_str,
+        preset_key=loc,
         is_mobile=is_mobile,
         hours=args.hours,
-        hourly=args.hourly,
-        parquet_path=args.file,
+        hourly=not args.step_3h,
+        out_console=console,
     )
 
 

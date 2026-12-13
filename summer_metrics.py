@@ -331,10 +331,34 @@ def analyze_night_sleep(df_loc: pl.DataFrame) -> dict[str, Any]:
 # =============================================================================
 # C. DETECTOR DE VAGUADA COSTERA (REÑACA / VIÑA / CONCÓN)
 # =============================================================================
+def _mean_col(rows: list[dict[str, Any]], col: str, default: float = 0.0) -> float:
+    """Promedio de columna numérica ignorando None/NaN con fallback."""
+    vals: list[float] = []
+    for r in rows:
+        v = r.get(col)
+        if v is not None and not (isinstance(v, float) and math.isnan(v)):
+            vals.append(float(v))
+    return sum(vals) / len(vals) if vals else default
+
+
+def _beach_score_label(score: float) -> str:
+    """Etiqueta sobria canónica según puntaje del Índice Playero Humboldt."""
+    if score >= 8.5:
+        return "PLAYA OPTIMA"
+    if score >= 7.0:
+        return "BUENA PLAYA"
+    if score >= 5.5:
+        return "REGULAR (VIENTO/NUBES)"
+    if score >= 4.0:
+        return "FRESCO O VENTOSO"
+    return "NO APTO PLAYA"
+
+
 def detect_coastal_trough(df_day: pl.DataFrame) -> dict[str, Any]:
     """
-    Evalúa nubosidad baja (lcc), radiación directa (fdir), HR y ΔP/6h en ventana
-    diurna 09:00–18:00 CLT para diagnosticar Vaguada Costera y hora de despeje.
+    Evalúa nubosidad baja (lcc), nubosidad total (tcc), radiación directa (fdir),
+    HR y ΔP/6h en ventana diurna 09:00–18:00 CLT para diagnosticar cielo costero
+    (Vaguada Costera, Nuboso Alto, Sol Velado, Despejado) y hora de despeje.
     """
     df = ensure_local_columns(df_day)
     day_rows = [r for r in df.iter_rows(named=True) if 9 <= int(r["hora_local"]) <= 18]
@@ -345,14 +369,12 @@ def detect_coastal_trough(df_day: pl.DataFrame) -> dict[str, Any]:
     pm_rows = [r for r in day_rows if 13 <= int(r["hora_local"]) <= 18]
     pm_sust = [r for r in day_rows if 13 <= int(r["hora_local"]) <= 17]
 
-    def _mean(rows: list[dict[str, Any]], col: str, default: float = 0.0) -> float:
-        vals = [float(r[col]) for r in rows if r.get(col) is not None]
-        return sum(vals) / len(vals) if vals else default
-
-    lcc_am = _mean(am_rows or day_rows, "lcc_p50_pct", 0.0)
-    lcc_pm = _mean(pm_rows or day_rows, "lcc_p50_pct", 0.0)
-    lcc_pm_sust = _mean(pm_sust or pm_rows or day_rows, "lcc_p50_pct", 0.0)
-    fdir_pm = _mean(pm_rows or day_rows, "fdir_1h_p50_wm2", 500.0)
+    lcc_am = _mean_col(am_rows or day_rows, "lcc_p50_pct", 0.0)
+    lcc_pm = _mean_col(pm_rows or day_rows, "lcc_p50_pct", 0.0)
+    lcc_pm_sust = _mean_col(pm_sust or pm_rows or day_rows, "lcc_p50_pct", 0.0)
+    tcc_am = _mean_col(am_rows or day_rows, "tcc_p50_pct", lcc_am)
+    tcc_pm = _mean_col(pm_rows or day_rows, "tcc_p50_pct", lcc_pm)
+    fdir_pm = _mean_col(pm_rows or day_rows, "fdir_1h_p50_wm2", 500.0)
 
     hrs = [calc_relative_humidity(float(r["temp_5km_p50_c"]), _extract_row_dewpoint(r)) for r in day_rows]
     hr_mean = round(sum(hrs) / len(hrs), 1) if hrs else 0.0
@@ -361,24 +383,32 @@ def detect_coastal_trough(df_day: pl.DataFrame) -> dict[str, Any]:
     p_vals = [float(r["pressure_p50_hpa"]) for r in day_rows]
     delta_p_6h = round(p_vals[-1] - p_vals[0], 1) if len(p_vals) >= 2 else 0.0
 
-    # Hora estimada de despeje entre 10:00 y 16:00
-    clearing_hour: int | None = None
+    # Candidato de hora estimada de despeje entre 10:00 y 16:00
+    raw_clearing_hour: int | None = None
     for r in sorted(day_rows, key=lambda x: int(x["hora_local"])):
         h = int(r["hora_local"])
         if 10 <= h <= 16:
             lcc_h = float(r.get("lcc_p50_pct") or 0.0)
             fdir_h = float(r.get("fdir_1h_p50_wm2") or 0.0)
             if lcc_h < 40.0 and fdir_h >= 350.0:
-                clearing_hour = h
+                raw_clearing_hour = h
                 break
 
-    if lcc_pm_sust >= 60.0 or fdir_pm < 250.0:
+    clearing_hour: int | None = None
+    if lcc_pm_sust >= 60.0 or (lcc_pm_sust >= 40.0 and fdir_pm < 250.0):
         status = "VAGUADA PERSISTENTE"
         short_tag = "VagPersist"
-    elif lcc_am < 30.0 and lcc_pm < 30.0:
+    elif lcc_am < 30.0 and lcc_pm < 30.0 and ((tcc_pm >= 75.0 and fdir_pm < 450.0) or fdir_pm < 250.0):
+        status = "NUBOSO ALTO"
+        short_tag = "NubAlto"
+    elif lcc_am < 30.0 and lcc_pm < 30.0 and tcc_pm >= 70.0 and fdir_pm >= 450.0:
+        status = "SOL VELADO"
+        short_tag = "SolVelado"
+    elif lcc_am < 30.0 and lcc_pm < 30.0 and tcc_pm < 70.0 and fdir_pm >= 450.0:
         status = "DESPEJADO"
         short_tag = "Despejado"
     elif lcc_am >= 50.0 and lcc_pm < 35.0 and fdir_pm >= 400.0:
+        clearing_hour = raw_clearing_hour
         if clearing_hour is None:
             for r in sorted(day_rows, key=lambda x: int(x["hora_local"])):
                 h = int(r["hora_local"])
@@ -389,7 +419,11 @@ def detect_coastal_trough(df_day: pl.DataFrame) -> dict[str, Any]:
         short_tag = f"Desp{clearing_hour:02d}h" if clearing_hour is not None else "Quiebra"
     else:
         status = "PARCIAL / VARIABLE"
-        short_tag = f"Parcial({clearing_hour:02d}h)" if (lcc_am >= 50.0 and clearing_hour is not None) else "Parcial"
+        if lcc_am >= 50.0 and raw_clearing_hour is not None:
+            clearing_hour = raw_clearing_hour
+            short_tag = f"Parcial({clearing_hour:02d}h)"
+        else:
+            short_tag = "Parcial"
 
     return {
         "status": status,
@@ -397,6 +431,8 @@ def detect_coastal_trough(df_day: pl.DataFrame) -> dict[str, Any]:
         "clearing_hour": clearing_hour,
         "lcc_am_pct": round(lcc_am, 1),
         "lcc_pm_pct": round(lcc_pm, 1),
+        "tcc_am_pct": round(tcc_am, 1),
+        "tcc_pm_pct": round(tcc_pm, 1),
         "fdir_pm_wm2": round(fdir_pm, 1),
         "hr_day_mean_pct": hr_mean,
         "delta_p_6h": delta_p_6h,
@@ -437,6 +473,8 @@ def score_renaca_hour(
     tcc_val = tcc_pct if tcc_pct is not None else 0.0
     if lcc_val >= 65.0 or (fdir_wm2 is not None and fdir_wm2 < 200.0):
         pen_cloud = 3.0
+    elif lcc_val < 20.0 and tcc_val >= 70.0 and fdir_wm2 is not None and fdir_wm2 >= 500.0:
+        pen_cloud = 0.4
     elif lcc_val >= 40.0 or tcc_val >= 70.0:
         pen_cloud = 1.5
     elif lcc_val >= 20.0 or tcc_val >= 40.0:
@@ -475,17 +513,7 @@ def score_renaca_hour(
 
     raw_score = 10.0 - (pen_temp + pen_wind + pen_cloud + pen_rain)
     score = round(max(1.0, min(10.0, raw_score)), 1)
-
-    if score >= 8.5:
-        label = "PLAYA OPTIMA"
-    elif score >= 7.0:
-        label = "BUENA PLAYA"
-    elif score >= 5.5:
-        label = "REGULAR (VIENTO/NUBES)"
-    elif score >= 4.0:
-        label = "FRESCO O VENTOSO"
-    else:
-        label = "NO APTO PLAYA"
+    label = _beach_score_label(score)
 
     return {
         "score": score,
@@ -540,8 +568,9 @@ def analyze_renaca_beach(df_day: pl.DataFrame) -> dict[str, Any]:
     lcc_vals = [float(r["lcc_p50_pct"]) for r in core_rows if r.get("lcc_p50_pct") is not None]
     tcc_vals = [float(r["tcc_p50_pct"]) for r in core_rows if r.get("tcc_p50_pct") is not None]
     fdir_vals = [float(r["fdir_1h_p50_wm2"]) for r in core_rows if r.get("fdir_1h_p50_wm2") is not None]
-    sum_tp = sum(float(r["tp_1h_mean_mm"]) for r in core_rows)
-    max_im90 = max(float(r["imerg_1h_p90_mm"]) for r in core_rows)
+    peak_tp_1h = max(float(r.get("tp_1h_mean_mm") or 0.0) for r in core_rows)
+    sum_tp = sum(float(r.get("tp_1h_mean_mm") or 0.0) for r in core_rows)
+    max_im90 = max(float(r.get("imerg_1h_p90_mm") or 0.0) for r in core_rows)
 
     day_eval = score_renaca_hour(
         temp_c=avg_temp,
@@ -550,9 +579,17 @@ def analyze_renaca_beach(df_day: pl.DataFrame) -> dict[str, Any]:
         lcc_pct=(sum(lcc_vals) / len(lcc_vals)) if lcc_vals else None,
         tcc_pct=(sum(tcc_vals) / len(tcc_vals)) if tcc_vals else None,
         fdir_wm2=(sum(fdir_vals) / len(fdir_vals)) if fdir_vals else None,
-        tp_mm=sum_tp,
+        tp_mm=peak_tp_1h,
         imerg_p90_mm=max_im90,
     )
+
+    # Guardrail para llovizna persistente prolongada real sin pico horario >= 0.2 mm/h
+    if day_eval["penalties"]["rain"] == 0.0 and sum_tp >= 1.5:
+        day_eval["penalties"]["rain"] = 1.5
+        total_pen = sum(day_eval["penalties"].values())
+        new_score = round(max(1.0, min(10.0, 10.0 - total_pen)), 1)
+        day_eval["score"] = new_score
+        day_eval["label"] = _beach_score_label(new_score)
 
     # Mejor sub-ventana continua de >= 3 horas dentro de 10:00-19:00
     best_window = None

@@ -18,12 +18,12 @@ Este documento registra los flujos de usuario, componentes y comandos de verific
 ---
 
 ## 2. Modo Verano Chile Central & Índice Playero Humboldt (`./weather`)
-* **Descripción**: Interfaz CLI/TUI sobria y *mobile-first* (`<50` columnas en terminales móviles o con `-m`, vista extendida con `--desktop`) impulsada por el motor físico puro [`summer_metrics.py`](../../summer_metrics.py). Incluye:
-  * **Verano Urbano (default `casa` — Ñuñoa / Santiago)**: Olas de calor diurnas (umbrales DMC), confort nocturno/sueño + ventana de ventilación natural (`T <= 22°C`), ventanas de deporte AM/PM, proxy UV y riesgo de incendios.
-  * **Costa V Región (`--renaca`, `--vina`, `--concon`)**: Índice Playero Reñaca/Humboldt (1.0–10.0) con desglose de penalizaciones (`T`, `V`, `N`, `L`), detector de Vaguada Costera con hora estimada de despeje, mejor bloque continuo (`>= 3h`) y aviso de hora de entrada de surada.
-  * **Monitor de Incendios (`--quilpue`, `--incendios`)**: Comparativa multizona (`Quilpué`, `Viña/Las Salinas`, `Pie Andino`, `Santiago`) con Regla 30-30-30, VPD (`kPa`), recuperación nocturna de HR (`00–07h`), ráfagas 10m/100m y detección de viento Puelche/Raco (`u < -2 m/s`).
+* **Descripción**: Interfaz CLI/TUI estilo **Omarchy Cyber HUD** (paleta dinámica leída desde `~/.local/state/omarchy/current/theme/colors.toml`, marcos `box.SQUARE`, sparklines térmicos, badges invertidos y **matriz completa de 24 horas `00h–23h`**), *mobile-first* (`<50` columnas con `-m` o terminales estrechas; vista extendida con `--desktop`) impulsada por [`summer_metrics.py`](../../summer_metrics.py). Incluye:
+  * **Verano Urbano (default `casa` — Ñuñoa / Santiago)**: Olas de calor diurnas (umbrales DMC), confort nocturno/sueño + ventana de ventilación natural (`T <= 22°C`), ventanas de deporte AM/PM, proxy UV, riesgo de incendios y matriz completa de 24h.
+  * **Costa V Región (`--renaca`, `--vina`, `--concon`)**: Índice Playero Reñaca/Humboldt (1.0–10.0) con desglose de penalizaciones (`T`, `V`, `N`, `L`), detector de Vaguada Costera con hora estimada de despeje, mejor bloque continuo (`>= 3h`), aviso de surada y matriz 24h (`Score` activo `10:00–19:00`).
+  * **Monitor de Incendios (`--quilpue`, `--incendios`)**: Comparativa multizona (`Quilpué`, `Viña/Las Salinas`, `Pie Andino`, `Santiago`) con Regla 30-30-30, VPD (`kPa`), recuperación nocturna de HR (`00–07h`), ráfagas 10m/100m, detección Puelche/Raco (`u < -2 m/s`) y matriz horaria 24h de riesgo.
   * **Plan Escape 7 Días (`--escape` / `--costa`)**: Comparativa lado a lado Santiago vs Reñaca con veredicto automático (`ESCAPAR`, `PLAYA OK`, `VAGUADA`, `VIENTO`, `QUEDARSE`).
-* **Componentes**: [`weather`](../../weather), [`weather_app.py`](../../weather_app.py), [`summer_metrics.py`](../../summer_metrics.py), [`tests/test_summer_metrics.py`](../../tests/test_summer_metrics.py).
+* **Componentes**: [`weather`](../../weather), [`weather_app.py`](../../weather_app.py), [`summer_metrics.py`](../../summer_metrics.py), [`tests/test_summer_metrics.py`](../../tests/test_summer_metrics.py), [`tests/test_weather_app.py`](../../tests/test_weather_app.py).
 * **Comandos de Verificación**:
   ```bash
   ./weather -m
@@ -37,16 +37,16 @@ Este documento registra los flujos de usuario, componentes y comandos de verific
 
 ---
 
-## 3. Analizador Sinóptico y Cuenca WN3 (`./storm`)
-* **Descripción**: Tablero sinóptico y topográfico exclusivo de WeatherNext 3.0 para Chile Central (RM, Precordillera, Cajón del Maipo, V Región, Rancagua y La Serena) a paso de 1h/3h, cálculo de acumulados ERA5-Head e IMERG Satélite, Isoterma 0°C a 5 km, ráfagas P90 y modo móvil `<50` columnas.
-* **Componentes**: [`storm`](../../storm), [`storm_tui.py`](../../storm_tui.py).
+## 3. Analizador Sinóptico y Cuenca WN3 (`./storm` / `./weather --storm`)
+* **Descripción**: Tablero sinóptico y topográfico exclusivo de WeatherNext 3.0 para Chile Central (RM, Precordillera, Cajón del Maipo, V Región, Rancagua y La Serena) estandarizado al estilo **Omarchy Cyber HUD** vía [`tui_common.py`](../../tui_common.py) (`box.SQUARE`, paleta dinámica Omarchy, paneles numerados, modo móvil `<50` columnas y escritorio `--desktop`). Calcula acumulados ERA5-Head e IMERG Satélite, Isoterma 0°C a 5 km, ráfagas P90 y cronograma 1h/3h desde la hora CLT actual.
+* **Componentes**: [`storm`](../../storm), [`storm_tui.py`](../../storm_tui.py), [`tui_common.py`](../../tui_common.py), [`tests/test_storm_tui.py`](../../tests/test_storm_tui.py).
 * **Comandos de Verificación**:
   ```bash
   ./storm
   ./storm -m
   ./storm -m --renaca
-  ./storm --cordillera --hourly --hours 36
-  ./storm --app -m
+  ./storm --desktop --cordillera --hourly --hours 36
+  ./weather --storm -m
   ```
 
 ---

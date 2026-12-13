@@ -27,7 +27,7 @@ flowchart LR
 
 * **Extracción Nativa BigQuery WN3 (`query_weathernext3.py`)**: Consulta columnar de 168 horas (7 días) sobre `weathernext_3_0_0_0p05deg` y `weathernext_3_0_0_0p1deg`, con JOIN canónico entero `(i10, j10)`, percentiles extremos (`temp_5km_p90_c`, `temp_5km_p10_c`) y vectores de viento a 10m (`wind_u_10m_p50`, `wind_v_10m_p50`, `wind_dir_10m_deg`).
 * **Motor Físico Puro (`summer_metrics.py`)**: Módulo desacoplado sin dependencias de UI para olas de calor diurnas (umbrales DMC), confort nocturno/sueño y ventilación natural, vaguada costera y hora de despeje, Índice Playero Reñaca/Humboldt, riesgo de incendios forestales (30-30-30, VPD, HR nocturna, Puelche), proxy UV y ventanas de deporte.
-* **Interfaz Sobria y Mobile-First (`./weather` & `./storm`)**: Detección automática de pantallas estrechas (`<60` cols), vistas compactas `<50` columnas para SSH móvil y vistas extendidas con `--desktop`.
+* **Interfaz Cyber Omarchy & Mobile-First (`./weather` & `./storm`)**: Paleta adaptable al tema Omarchy activo (`~/.local/state/omarchy/current/theme/colors.toml`), marcos `box.SQUARE`, sparklines térmicos, matriz horaria completa de **24 horas (`00h–23h`)**, detección automática de pantallas estrechas (`<60` cols) y vistas compactas `<50` columnas para SSH móvil.
 
 ---
 
@@ -63,13 +63,17 @@ flowchart LR
 ./weather --desktop --escape
 ```
 
-### Analizador Sinóptico (`./storm`) & Exploración Offline
+### Analizador Sinóptico (`./storm` o `./weather --storm`) & Exploración Offline
 ```bash
-# Tablero sinóptico 1h/3h para Chile Central (escritorio y móvil)
+# Tablero sinóptico 1h/3h para Chile Central (Omarchy Cyber HUD, escritorio y móvil)
 ./storm
 ./storm -m
 ./storm -m --renaca
-./storm --cordillera --hourly --hours 36
+./storm --desktop --cordillera --hourly --hours 36
+
+# También accesible directamente desde ./weather:
+./weather --storm -m
+./weather --storm --desktop --renaca
 
 # Inspección estadística offline del Parquet ($0 GCP)
 uv run python explore_local.py
@@ -101,18 +105,21 @@ uv run python explore_local.py
 
 ```text
 weathernext/
-├── weather                   # Wrapper CLI Modo Verano
-├── weather_app.py            # Interfaz TUI sobria mobile-first (./weather)
+├── weather                   # Wrapper CLI Modo Verano (+ --storm)
+├── weather_app.py            # Interfaz TUI Omarchy Cyber HUD (./weather)
 ├── summer_metrics.py         # Motor físico puro (7 módulos de verano)
 ├── storm                     # Wrapper CLI Analizador Sinóptico WN3
-├── storm_tui.py              # Tablero sinóptico WN3 Chile Central (./storm)
+├── storm_tui.py              # Tablero sinóptico WN3 Omarchy HUD (./storm)
+├── tui_common.py             # Paleta Omarchy, presets y helpers HUD compartidos
 ├── query_weathernext3.py     # Extractor BigQuery Analytics Hub WN3 (168h)
 ├── zarr_wn3_fallback.py      # Fallback GCS Zarr v3 ($0, libzstd)
 ├── meter / meter.py          # Conciliador de cuota Free Tier
 ├── usage_tracker.py          # Persistencia SQLite (data/usage.db)
 ├── explore_local.py          # Explorador offline Parquet
 ├── tests/
-│   └── test_summer_metrics.py
+│   ├── test_summer_metrics.py
+│   ├── test_weather_app.py
+│   └── test_storm_tui.py
 ├── config.ini / config.example.ini
 ├── pyproject.toml
 ├── references/features/README.md

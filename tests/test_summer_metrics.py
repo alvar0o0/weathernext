@@ -250,6 +250,106 @@ class TestSummerMetrics(unittest.TestCase):
         self.assertEqual(sport_res["morning_window"], "06:00-09:00")
         self.assertEqual(sport_res["evening_window"], "desde 20:00")
 
+    def test_coastal_sky_classification_tcc_vs_lcc(self):
+        start = datetime(2026, 12, 6, 0, 0)
+
+        # 1. NUBOSO ALTO: LCC ~2%, TCC 100%, FDIR 275 W/m²
+        df_high_overcast = _make_hourly_df(
+            start,
+            24,
+            temp_fn=lambda dt, i: 19.0,
+            lcc_fn=lambda dt, i: 2.0,
+            tcc_fn=lambda dt, i: 100.0,
+            fdir_fn=lambda dt, i: 275.0,
+        )
+        res_high = detect_coastal_trough(df_high_overcast)
+        self.assertEqual(res_high["status"], "NUBOSO ALTO")
+        self.assertEqual(res_high["short_tag"], "NubAlto")
+        self.assertIsNone(res_high["clearing_hour"])
+        self.assertEqual(res_high["tcc_pm_pct"], 100.0)
+
+        # 2. SOL VELADO: LCC ~5%, TCC 90%, FDIR 660 W/m² + pen_cloud == 0.4
+        df_veiled = _make_hourly_df(
+            start,
+            24,
+            temp_fn=lambda dt, i: 23.0,
+            lcc_fn=lambda dt, i: 5.0,
+            tcc_fn=lambda dt, i: 90.0,
+            fdir_fn=lambda dt, i: 660.0,
+        )
+        res_veiled = detect_coastal_trough(df_veiled)
+        self.assertEqual(res_veiled["status"], "SOL VELADO")
+        self.assertEqual(res_veiled["short_tag"], "SolVelado")
+        self.assertIsNone(res_veiled["clearing_hour"])
+        hr_veiled = score_renaca_hour(
+            temp_c=23.0, wind_10m_kmh=10.0, gust_10m_kmh=15.0,
+            lcc_pct=5.0, tcc_pct=90.0, fdir_wm2=660.0,
+        )
+        self.assertEqual(hr_veiled["penalties"]["cloud"], 0.4)
+
+        # 3. DESPEJADO: LCC 5%, TCC 15%, FDIR 750 W/m²
+        df_clear = _make_hourly_df(
+            start,
+            24,
+            temp_fn=lambda dt, i: 24.0,
+            lcc_fn=lambda dt, i: 5.0,
+            tcc_fn=lambda dt, i: 15.0,
+            fdir_fn=lambda dt, i: 750.0,
+        )
+        res_clear = detect_coastal_trough(df_clear)
+        self.assertEqual(res_clear["status"], "DESPEJADO")
+        self.assertEqual(res_clear["short_tag"], "Despejado")
+        self.assertIsNone(res_clear["clearing_hour"])
+
+        # Compatibilidad retroactiva si faltara columna tcc_p50_pct
+        df_no_tcc = df_clear.drop("tcc_p50_pct")
+        res_no_tcc = detect_coastal_trough(df_no_tcc)
+        self.assertEqual(res_no_tcc["status"], "DESPEJADO")
+        self.assertEqual(res_no_tcc["tcc_pm_pct"], 5.0)
+
+    def test_renaca_beach_precipitation_units_and_drizzle_guardrail(self):
+        start = datetime(2026, 12, 5, 0, 0)
+
+        # 4. Garúa matinal leve (0.08 mm/h x 5h = 0.40 mm, imerg_p90 = 0.0) -> rain == 0.0
+        df_light_drizzle = _make_hourly_df(
+            start,
+            24,
+            temp_fn=lambda dt, i: 22.0,
+            lcc_fn=lambda dt, i: 10.0,
+            fdir_fn=lambda dt, i: 700.0,
+            tp_fn=lambda dt, i: 0.08 if 10 <= dt.hour <= 14 else 0.0,
+            imerg_p90_fn=lambda dt, i: 0.0,
+        )
+        res_light = analyze_renaca_beach(df_light_drizzle)
+        self.assertEqual(res_light["penalties"]["rain"], 0.0)
+
+        # 5. Llovizna persistente prolongada (0.18 mm/h x 9h = 1.62 mm, imerg_p90 = 0.0) -> rain == 1.5
+        df_prolonged_drizzle = _make_hourly_df(
+            start,
+            24,
+            temp_fn=lambda dt, i: 22.0,
+            lcc_fn=lambda dt, i: 10.0,
+            fdir_fn=lambda dt, i: 700.0,
+            tp_fn=lambda dt, i: 0.18 if 10 <= dt.hour <= 18 else 0.0,
+            imerg_p90_fn=lambda dt, i: 0.0,
+        )
+        res_prolonged = analyze_renaca_beach(df_prolonged_drizzle)
+        self.assertEqual(res_prolonged["penalties"]["rain"], 1.5)
+        self.assertEqual(res_prolonged["score"], 8.5)
+
+        # 6. Lluvia horaria real (peak tp = 0.5 mm/h en una hora) -> rain == 3.0
+        df_real_rain = _make_hourly_df(
+            start,
+            24,
+            temp_fn=lambda dt, i: 22.0,
+            lcc_fn=lambda dt, i: 10.0,
+            fdir_fn=lambda dt, i: 700.0,
+            tp_fn=lambda dt, i: 0.5 if dt.hour == 13 else 0.0,
+            imerg_p90_fn=lambda dt, i: 0.0,
+        )
+        res_real = analyze_renaca_beach(df_real_rain)
+        self.assertEqual(res_real["penalties"]["rain"], 3.0)
+
 
 if __name__ == "__main__":
     unittest.main()
